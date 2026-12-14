@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+import type { AppDatabase } from './runtime-db.ts';
 import { DEFAULT_GRADING_SCALE, ROLE_PERMISSION_DEFAULTS } from '../packages/configuration/index.ts';
 import {
   DifficultyLevel,
@@ -19,9 +19,9 @@ function qHash(title: string, domain: string, jobRole: string): string {
     .digest('hex');
 }
 
-export function seedEnterpriseDatabase(db: DatabaseSync): void {
-  const existingOrg = db.prepare('SELECT COUNT(*) as cnt FROM org_organizations').get() as { cnt: number };
-  if (existingOrg.cnt > 0) return;
+export async function seedEnterpriseDatabase(db: AppDatabase): Promise<void> {
+  const existingOrg = await db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM org_organizations');
+  if (Number(existingOrg?.cnt ?? 0) > 0) return;
 
   const now = new Date().toISOString();
   const inTwoHours = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
@@ -32,43 +32,43 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
   const yesterdayEnd = new Date(Date.now() - 23 * 3600 * 1000).toISOString();
 
   // Organizations
-  const insertOrg = db.prepare(`
+  const insertOrgSql = `
     INSERT INTO org_organizations (id, name, slug, industry, primary_color, logo_text, timezone, is_active, data_retention_days, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  insertOrg.run('org_apex', 'Apex Cloud Systems', 'apex-cloud', 'Cloud Infrastructure', '#1D4ED8', 'AC', 'America/New_York', 1, 365, now, now);
-  insertOrg.run('org_meridian', 'Meridian FinTech', 'meridian-fintech', 'Financial Technology', '#0F766E', 'MF', 'Europe/London', 1, 730, now, now);
+  `;
+  await db.run(insertOrgSql, 'org_apex', 'Apex Cloud Systems', 'apex-cloud', 'Cloud Infrastructure', '#1D4ED8', 'AC', 'America/New_York', 1, 365, now, now);
+  await db.run(insertOrgSql, 'org_meridian', 'Meridian FinTech', 'meridian-fintech', 'Financial Technology', '#0F766E', 'MF', 'Europe/London', 1, 730, now, now);
 
   // Org Settings
-  const insertSettings = db.prepare(`
+  const insertSettingsSql = `
     INSERT INTO org_settings (organization_id, grading_scale_json, blind_panel_evaluation, recording_enabled, otp_expiry_minutes, updated_at)
     VALUES (?, ?, ?, ?, ?, ?)
-  `);
-  insertSettings.run('org_apex', JSON.stringify(DEFAULT_GRADING_SCALE), 0, 0, 10, now);
-  insertSettings.run('org_meridian', JSON.stringify(DEFAULT_GRADING_SCALE), 1, 0, 10, now);
+  `;
+  await db.run(insertSettingsSql, 'org_apex', JSON.stringify(DEFAULT_GRADING_SCALE), 0, 0, 10, now);
+  await db.run(insertSettingsSql, 'org_meridian', JSON.stringify(DEFAULT_GRADING_SCALE), 1, 0, 10, now);
 
   // Departments
-  const insertDept = db.prepare(`
+  const insertDeptSql = `
     INSERT INTO org_departments (id, organization_id, name, code, head_user_id, created_at)
     VALUES (?, ?, ?, ?, ?, ?)
-  `);
-  insertDept.run('dept_platform', 'org_apex', 'Platform & SRE Engineering', 'PLAT', 'usr_hm_apex', now);
-  insertDept.run('dept_product', 'org_apex', 'Core Product Engineering', 'PROD', 'usr_hm_apex', now);
-  insertDept.run('dept_people', 'org_apex', 'People & Talent Acquisition', 'TA', 'usr_hr_apex', now);
-  insertDept.run('dept_sec', 'org_meridian', 'Payments Security & Risk', 'SEC', 'usr_admin_meridian', now);
+  `;
+  await db.run(insertDeptSql, 'dept_platform', 'org_apex', 'Platform & SRE Engineering', 'PLAT', 'usr_hm_apex', now);
+  await db.run(insertDeptSql, 'dept_product', 'org_apex', 'Core Product Engineering', 'PROD', 'usr_hm_apex', now);
+  await db.run(insertDeptSql, 'dept_people', 'org_apex', 'People & Talent Acquisition', 'TA', 'usr_hr_apex', now);
+  await db.run(insertDeptSql, 'dept_sec', 'org_meridian', 'Payments Security & Risk', 'SEC', 'usr_admin_meridian', now);
 
   // Permissions & Roles
   const allPerms = Array.from(new Set(Object.values(ROLE_PERMISSION_DEFAULTS).flat()));
-  const insertPerm = db.prepare(`INSERT OR IGNORE INTO authz_permissions (code, category, description) VALUES (?, ?, ?)`);
+  const insertPermSql = `INSERT OR IGNORE INTO authz_permissions (code, category, description) VALUES (?, ?, ?)`;
   for (const p of allPerms) {
-    insertPerm.run(p, p.split(':')[0], `Permission to ${p.replace(':', ' ')}`);
+    await db.run(insertPermSql, p, p.split(':')[0], `Permission to ${p.replace(':', ' ')}`);
   }
 
-  const insertRole = db.prepare(`
-    INSERT INTO authz_roles (id, organization_id, code, name, description, is_system, created_at)
+  const insertRoleSql = `
+    INSERT OR IGNORE INTO authz_roles (id, organization_id, code, name, description, is_system, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
-  `);
-  const insertRolePerm = db.prepare(`INSERT OR IGNORE INTO authz_role_permissions (role_id, permission_code) VALUES (?, ?)`);
+  `;
+  const insertRolePermSql = `INSERT OR IGNORE INTO authz_role_permissions (role_id, permission_code) VALUES (?, ?)`;
 
   const roleDefs: Array<{ id: string; code: RoleCode; name: string; desc: string }> = [
     { id: 'role_super_admin', code: RoleCode.SUPER_ADMIN, name: 'Super Admin', desc: 'Global platform administrator' },
@@ -80,21 +80,21 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
     { id: 'role_auditor', code: RoleCode.AUDITOR, name: 'Auditor', desc: 'Read-only compliance & audit review' },
   ];
   for (const r of roleDefs) {
-    insertRole.run(r.id, null, r.code, r.name, r.desc, 1, now);
+    await db.run(insertRoleSql, r.id, null, r.code, r.name, r.desc, 1, now);
     for (const perm of ROLE_PERMISSION_DEFAULTS[r.code]) {
-      insertRolePerm.run(r.id, perm);
+      await db.run(insertRolePermSql, r.id, perm);
     }
   }
 
   // Users
-  const insertUser = db.prepare(`
+  const insertUserSql = `
     INSERT INTO identity_users (id, email, full_name, title, timezone, is_active, is_super_admin, last_login_at, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  const insertMember = db.prepare(`
+  `;
+  const insertMemberSql = `
     INSERT INTO org_memberships (id, organization_id, user_id, department_id, role_code, is_active, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
-  `);
+  `;
 
   const usersSeed = [
     { id: 'usr_super', email: 'superadmin@talentgrid.io', name: 'Elena Vance', title: 'Platform Principal', tz: 'UTC', sa: 1, org: 'org_apex', dept: 'dept_platform', role: RoleCode.SUPER_ADMIN },
@@ -109,11 +109,11 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
   ];
 
   for (const u of usersSeed) {
-    insertUser.run(u.id, u.email, u.name, u.title, u.tz, 1, u.sa, now, now, now);
-    insertMember.run(`mem_${u.id}`, u.org, u.id, u.dept, u.role, 1, now);
+    await db.run(insertUserSql, u.id, u.email, u.name, u.title, u.tz, 1, u.sa, now, now, now);
+    await db.run(insertMemberSql, `mem_${u.id}`, u.org, u.id, u.dept, u.role, 1, now);
   }
   // Multi-org membership demonstration: Sarah Jenkins also advises Meridian FinTech as an Interviewer
-  insertMember.run('mem_sarah_meridian', 'org_meridian', 'usr_int_apex', 'dept_sec', RoleCode.INTERVIEWER, 1, now);
+  await db.run(insertMemberSql, 'mem_sarah_meridian', 'org_meridian', 'usr_int_apex', 'dept_sec', RoleCode.INTERVIEWER, 1, now);
 
   // Selection Criteria (Exact DevOps example from specification §18!)
   const devopsModuleRules = [
@@ -170,13 +170,12 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
     },
   ];
 
-  db.prepare(`
-    INSERT INTO eval_selection_criteria (
+  await db.run(
+    `INSERT INTO eval_selection_criteria (
       id, organization_id, name, job_role, overall_passing_score, minimum_evaluated_questions,
       minimum_assessment_coverage_pct, max_failed_critical_questions, skipped_denominator_policy,
       current_version, created_by, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     'crit_devops_sr',
     'org_apex',
     'Senior DevOps Engineer Bar v1',
@@ -192,15 +191,19 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
     now,
   );
 
-  db.prepare(`
-    INSERT INTO eval_selection_rules (id, criteria_id, version, module_rules_json, additional_rules_json)
-    VALUES (?, ?, ?, ?, ?)
-  `).run('rul_devops_v1', 'crit_devops_sr', 1, JSON.stringify(devopsModuleRules), JSON.stringify(devopsAdditionalRules));
+  await db.run(
+    `INSERT INTO eval_selection_rules (id, criteria_id, version, module_rules_json, additional_rules_json)
+     VALUES (?, ?, ?, ?, ?)`,
+    'rul_devops_v1',
+    'crit_devops_sr',
+    1,
+    JSON.stringify(devopsModuleRules),
+    JSON.stringify(devopsAdditionalRules),
+  );
 
-  db.prepare(`
-    INSERT INTO eval_criteria_versions (id, criteria_id, version, snapshot_json, created_by, created_at)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(
+  await db.run(
+    `INSERT INTO eval_criteria_versions (id, criteria_id, version, snapshot_json, created_by, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
     'cver_devops_v1',
     'crit_devops_sr',
     1,
@@ -216,17 +219,29 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
     { moduleName: 'API Design', weightage: 25, minimumScore: 60, mandatory: false },
     { moduleName: 'Communication', weightage: 15, minimumScore: 55, mandatory: false },
   ];
-  db.prepare(`
-    INSERT INTO eval_selection_criteria (
+  await db.run(
+    `INSERT INTO eval_selection_criteria (
       id, organization_id, name, job_role, overall_passing_score, minimum_evaluated_questions,
       minimum_assessment_coverage_pct, max_failed_critical_questions, skipped_denominator_policy,
       current_version, created_by, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run('crit_be_sr', 'org_apex', 'Staff Backend Engineer Bar', 'Backend Engineer', 72, 3, 60, 0, 'exclude_withdrawn_only', 1, 'usr_hm_apex', now, now);
-  db.prepare(`
-    INSERT INTO eval_selection_rules (id, criteria_id, version, module_rules_json, additional_rules_json)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    'crit_be_sr',
+    'org_apex',
+    'Staff Backend Engineer Bar',
+    'Backend Engineer',
+    72,
+    3,
+    60,
+    0,
+    'exclude_withdrawn_only',
+    1,
+    'usr_hm_apex',
+    now,
+    now,
+  );
+  await db.run(
+    `INSERT INTO eval_selection_rules (id, criteria_id, version, module_rules_json, additional_rules_json)
+     VALUES (?, ?, ?, ?, ?)`,
     'rul_be_v1',
     'crit_be_sr',
     1,
@@ -238,14 +253,15 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
   );
 
   // Job Profiles
-  const insertJob = db.prepare(`
+  const insertJobSql = `
     INSERT INTO job_profiles (
       id, organization_id, job_code, title, department_id, description, required_experience_years,
       mandatory_skills_json, optional_skills_json, required_technologies_json, interview_rounds_json,
       overall_passing_score, selection_criteria_id, is_template, status, created_by, created_at, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  insertJob.run(
+  `;
+  await db.run(
+    insertJobSql,
     'job_devops_sr',
     'org_apex',
     'JOB-PLAT-104',
@@ -269,7 +285,8 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
     now,
     now,
   );
-  insertJob.run(
+  await db.run(
+    insertJobSql,
     'job_be_staff',
     'org_apex',
     'JOB-PROD-208',
@@ -292,7 +309,8 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
     now,
     now,
   );
-  insertJob.run(
+  await db.run(
+    insertJobSql,
     'job_meridian_sec',
     'org_meridian',
     'MER-SEC-01',
@@ -314,14 +332,15 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
   );
 
   // Candidates
-  const insertCand = db.prepare(`
+  const insertCandSql = `
     INSERT INTO cand_candidates (
       id, organization_id, candidate_code, full_name, email, phone, current_designation,
       total_experience_years, relevant_experience_years, applied_job_id, skills_json,
       resume_summary, recruiter_remarks, interview_status, final_hiring_status, retention_days, created_at, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  insertCand.run(
+  `;
+  await db.run(
+    insertCandSql,
     'cand_maya',
     'org_apex',
     'CAN-2026-014',
@@ -341,7 +360,8 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
     now,
     now,
   );
-  insertCand.run(
+  await db.run(
+    insertCandSql,
     'cand_rohan',
     'org_apex',
     'CAN-2026-015',
@@ -361,7 +381,8 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
     yesterday,
     now,
   );
-  insertCand.run(
+  await db.run(
+    insertCandSql,
     'cand_elena_r',
     'org_apex',
     'CAN-2026-016',
@@ -381,7 +402,8 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
     now,
     now,
   );
-  insertCand.run(
+  await db.run(
+    insertCandSql,
     'cand_meridian_1',
     'org_meridian',
     'MER-CAN-009',
@@ -757,7 +779,7 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
     },
   ];
 
-  const insertQ = db.prepare(`
+  const insertQSql = `
     INSERT INTO qb_questions (
       id, organization_id, question_code, title, description, domain, job_role, module, topic, subtopic,
       technology, technology_version, difficulty, experience_level, question_type, expected_answer,
@@ -765,15 +787,16 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
       tags_json, interview_frequency, is_mandatory, is_critical, code_snippet, code_language,
       created_by, approved_by, version, status, content_hash, created_at, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  const insertQVer = db.prepare(`
+  `;
+  const insertQVerSql = `
     INSERT INTO qb_question_versions (id, organization_id, question_id, version, snapshot_json, changed_by, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
-  `);
+  `;
 
   for (const q of questionsSeed) {
     const hash = qHash(q.title, q.domain, q.role);
-    insertQ.run(
+    await db.run(
+      insertQSql,
       q.id,
       'org_apex',
       q.code,
@@ -810,11 +833,12 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
       now,
       now,
     );
-    insertQVer.run(`qv_${q.id}_1`, 'org_apex', q.id, 1, JSON.stringify(q), 'usr_hm_apex', now);
+    await db.run(insertQVerSql, `qv_${q.id}_1`, 'org_apex', q.id, 1, JSON.stringify(q), 'usr_hm_apex', now);
   }
 
   // Meridian isolated question
-  insertQ.run(
+  await db.run(
+    insertQSql,
     'q_meridian_1',
     'org_meridian',
     'MER-SEC-001',
@@ -853,7 +877,8 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
   );
 
   // Question Collections
-  db.prepare(`INSERT INTO qb_question_collections (id, organization_id, name, description, job_role, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`).run(
+  await db.run(
+    `INSERT INTO qb_question_collections (id, organization_id, name, description, job_role, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
     'col_devops_core',
     'org_apex',
     'Senior DevOps Technical Round 1 Set',
@@ -862,19 +887,22 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
     'usr_hm_apex',
     now,
   );
-  const insertColItem = db.prepare(`INSERT INTO qb_question_collection_items (collection_id, question_id, sort_order) VALUES (?, ?, ?)`);
-  ['q_k8s_cni_1', 'q_k8s_yaml_2', 'q_linux_proc_1', 'q_docker_layer_1', 'q_tf_state_1', 'q_aws_iam_1', 'q_cicd_canary_1', 'q_comm_postmortem_1'].forEach(
-    (qid, idx) => insertColItem.run('col_devops_core', qid, idx + 1),
-  );
+  const insertColItemSql = `INSERT INTO qb_question_collection_items (collection_id, question_id, sort_order) VALUES (?, ?, ?)`;
+  const coreColItems = ['q_k8s_cni_1', 'q_k8s_yaml_2', 'q_linux_proc_1', 'q_docker_layer_1', 'q_tf_state_1', 'q_aws_iam_1', 'q_cicd_canary_1', 'q_comm_postmortem_1'];
+  for (let idx = 0; idx < coreColItems.length; idx++) {
+    await db.run(insertColItemSql, 'col_devops_core', coreColItems[idx], idx + 1);
+  }
 
-  db.prepare(`INSERT INTO qb_question_favorites (user_id, question_id, created_at) VALUES (?, ?, ?)`).run(
+  await db.run(
+    `INSERT INTO qb_question_favorites (user_id, question_id, created_at) VALUES (?, ?, ?)`,
     'usr_int_apex',
     'q_k8s_cni_1',
     now,
   );
 
   // Interview Templates
-  db.prepare(`INSERT INTO int_templates (id, organization_id, name, job_role, rounds_json, default_duration_minutes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`).run(
+  await db.run(
+    `INSERT INTO int_templates (id, organization_id, name, job_role, rounds_json, default_duration_minutes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
     'tpl_devops_loop',
     'org_apex',
     'Senior DevOps 3-Round Assessment Loop',
@@ -889,17 +917,18 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
   );
 
   // Interviews
-  const insertInt = db.prepare(`
+  const insertIntSql = `
     INSERT INTO int_interviews (
       id, organization_id, interview_code, title, candidate_id, job_id, round_name, round_order,
       scheduled_at_utc, ends_at_utc, duration_minutes, timezone, question_collection_id,
       selection_criteria_id, aggregation_mode, blind_evaluation, status, invite_token_hash,
       invite_expires_at, started_at, ended_at, created_by, created_at, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+  `;
 
   // 1. Live In-Progress Interview (Maya Lin) - ready to join Live Interview Room!
-  insertInt.run(
+  await db.run(
+    insertIntSql,
     'int_live_maya',
     'org_apex',
     'INT-2026-101',
@@ -927,7 +956,8 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
   );
 
   // 2. Completed & Evaluated Interview (Rohan Kulkarni) - ready for Scorecards, Reports, Hiring Decisions!
-  insertInt.run(
+  await db.run(
+    insertIntSql,
     'int_done_rohan',
     'org_apex',
     'INT-2026-098',
@@ -955,7 +985,8 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
   );
 
   // 3. Scheduled Future Interview (Sophia Alvarez)
-  insertInt.run(
+  await db.run(
+    insertIntSql,
     'int_sched_sophia',
     'org_apex',
     'INT-2026-105',
@@ -983,27 +1014,26 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
   );
 
   // Panels
-  const insertPanel = db.prepare(`INSERT INTO int_panels (id, organization_id, interview_id, user_id, is_lead, weightage, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`);
-  insertPanel.run('pan_1', 'org_apex', 'int_live_maya', 'usr_int_apex', 1, 1.5, now);
-  insertPanel.run('pan_2', 'org_apex', 'int_live_maya', 'usr_int2_apex', 0, 1.0, now);
-  insertPanel.run('pan_3', 'org_apex', 'int_done_rohan', 'usr_int_apex', 1, 1.0, yesterday);
-  insertPanel.run('pan_4', 'org_apex', 'int_done_rohan', 'usr_int2_apex', 0, 1.0, yesterday);
-  insertPanel.run('pan_5', 'org_apex', 'int_sched_sophia', 'usr_int2_apex', 1, 1.0, now);
+  const insertPanelSql = `INSERT INTO int_panels (id, organization_id, interview_id, user_id, is_lead, weightage, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`;
+  await db.run(insertPanelSql, 'pan_1', 'org_apex', 'int_live_maya', 'usr_int_apex', 1, 1.5, now);
+  await db.run(insertPanelSql, 'pan_2', 'org_apex', 'int_live_maya', 'usr_int2_apex', 0, 1.0, now);
+  await db.run(insertPanelSql, 'pan_3', 'org_apex', 'int_done_rohan', 'usr_int_apex', 1, 1.0, yesterday);
+  await db.run(insertPanelSql, 'pan_4', 'org_apex', 'int_done_rohan', 'usr_int2_apex', 0, 1.0, yesterday);
+  await db.run(insertPanelSql, 'pan_5', 'org_apex', 'int_sched_sophia', 'usr_int2_apex', 1, 1.0, now);
 
   // Meeting Rooms
-  const insertRoom = db.prepare(`INSERT INTO mtg_rooms (id, organization_id, interview_id, room_name, provider, waiting_room_enabled, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
-  insertRoom.run('room_live_maya', 'org_apex', 'int_live_maya', 'talentgrid-int-live-maya', 'webrtc-ws', 1, 1, now);
-  insertRoom.run('room_sched_sophia', 'org_apex', 'int_sched_sophia', 'talentgrid-int-sched-sophia', 'webrtc-ws', 1, 1, now);
+  const insertRoomSql = `INSERT INTO mtg_rooms (id, organization_id, interview_id, room_name, provider, waiting_room_enabled, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
+  await db.run(insertRoomSql, 'room_live_maya', 'org_apex', 'int_live_maya', 'talentgrid-int-live-maya', 'webrtc-ws', 1, 1, now);
+  await db.run(insertRoomSql, 'room_sched_sophia', 'org_apex', 'int_sched_sophia', 'talentgrid-int-sched-sophia', 'webrtc-ws', 1, 1, now);
 
   // Pre-seed 1 published question in Maya's live room so interviewers and candidates see live question sync immediately
   const firstQ = questionsSeed[0];
-  db.prepare(`
-    INSERT INTO qd_published_questions (
+  await db.run(
+    `INSERT INTO qd_published_questions (
       id, organization_id, interview_id, source_question_id, snapshot_json, module, topic, difficulty,
       question_type, max_marks, weightage, expected_duration_seconds, is_mandatory, is_critical,
       status, published_by, published_at, timer_started_at, sort_order
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     'pq_maya_1',
     'org_apex',
     'int_live_maya',
@@ -1050,24 +1080,26 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
     { pqId: 'pq_rohan_7', q: questionsSeed[7], awarded: 8.5, outcome: 'Evaluated' },
   ];
 
-  const insertPQ = db.prepare(`
+  const insertPQSql = `
     INSERT INTO qd_published_questions (
       id, organization_id, interview_id, source_question_id, snapshot_json, module, topic, difficulty,
       question_type, max_marks, weightage, expected_duration_seconds, is_mandatory, is_critical,
       status, published_by, published_at, answered_at, sort_order
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  const insertEval = db.prepare(`
+  `;
+  const insertEvalSql = `
     INSERT INTO asm_question_evaluations (
       id, organization_id, interview_id, published_question_id, interviewer_id, outcome_type,
       max_marks, awarded_marks, grade, technical_accuracy, conceptual_understanding,
       problem_solving, practical_knowledge, communication, answer_completeness,
       comments, strengths, weaknesses, improvement_areas, is_draft, is_locked, evaluated_at, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+  `;
 
-  rohanQuestions.forEach((item, idx) => {
-    insertPQ.run(
+  for (let idx = 0; idx < rohanQuestions.length; idx++) {
+    const item = rohanQuestions[idx];
+    await db.run(
+      insertPQSql,
       item.pqId,
       'org_apex',
       'int_done_rohan',
@@ -1099,7 +1131,8 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
       yesterday,
       idx + 1,
     );
-    insertEval.run(
+    await db.run(
+      insertEvalSql,
       `ev_${item.pqId}`,
       'org_apex',
       'int_done_rohan',
@@ -1124,14 +1157,13 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
       yesterdayEnd,
       yesterdayEnd,
     );
-  });
+  }
 
-  db.prepare(`
-    INSERT INTO asm_interviewer_scorecards (
+  await db.run(
+    `INSERT INTO asm_interviewer_scorecards (
       id, organization_id, interview_id, interviewer_id, recommendation, overall_remarks,
       total_awarded, total_max, overall_percentage, grade, is_locked, submitted_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     'sc_int_rohan_sarah',
     'org_apex',
     'int_done_rohan',
@@ -1163,13 +1195,12 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
     { ruleId: 'rule_max_crit_fail', ruleType: 'MAX_FAILED_CRITICAL_QUESTIONS', label: 'Maximum Failed Critical Questions <= 0', logicalGroup: 'AND', requiredValue: '0', actualValue: '0', passed: true },
   ];
 
-  db.prepare(`
-    INSERT INTO eval_interview_results (
+  await db.run(
+    `INSERT INTO eval_interview_results (
       id, organization_id, interview_id, criteria_id, criteria_version, eligibility_status,
       overall_percentage, weighted_percentage, grade, module_breakdown_json, rule_results_json,
       coverage_json, evaluated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     'res_rohan_1',
     'org_apex',
     'int_done_rohan',
@@ -1186,17 +1217,16 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
   );
 
   // Notification Templates & Initial Notification Log
-  const insertNotifTpl = db.prepare(`INSERT INTO notif_templates (id, organization_id, event_type, subject_template, body_template, updated_at) VALUES (?, ?, ?, ?, ?, ?)`);
-  insertNotifTpl.run('ntpl_otp', 'org_apex', 'LOGIN_OTP', 'Your {{organizationName}} Verification Code', 'Use one-time code {{otp}} to sign in. Expires in {{expiryMinutes}} minutes.', now);
-  insertNotifTpl.run('ntpl_invite', 'org_apex', 'CANDIDATE_INVITATION', 'Interview Scheduled: {{jobTitle}} at {{organizationName}}', 'Hello {{candidateName}}, your {{roundName}} is scheduled for {{scheduledTime}}. Join securely via {{meetingUrl}}.', now);
-  insertNotifTpl.run('ntpl_result', 'org_apex', 'CANDIDATE_RESULT', 'Update on Your {{jobTitle}} Interview with {{organizationName}}', 'Hello {{candidateName}}, your application status has been updated to: {{decision}}.', now);
+  const insertNotifTplSql = `INSERT INTO notif_templates (id, organization_id, event_type, subject_template, body_template, updated_at) VALUES (?, ?, ?, ?, ?, ?)`;
+  await db.run(insertNotifTplSql, 'ntpl_otp', 'org_apex', 'LOGIN_OTP', 'Your {{organizationName}} Verification Code', 'Use one-time code {{otp}} to sign in. Expires in {{expiryMinutes}} minutes.', now);
+  await db.run(insertNotifTplSql, 'ntpl_invite', 'org_apex', 'CANDIDATE_INVITATION', 'Interview Scheduled: {{jobTitle}} at {{organizationName}}', 'Hello {{candidateName}}, your {{roundName}} is scheduled for {{scheduledTime}}. Join securely via {{meetingUrl}}.', now);
+  await db.run(insertNotifTplSql, 'ntpl_result', 'org_apex', 'CANDIDATE_RESULT', 'Update on Your {{jobTitle}} Interview with {{organizationName}}', 'Hello {{candidateName}}, your application status has been updated to: {{decision}}.', now);
 
-  db.prepare(`
-    INSERT INTO notif_notifications (
+  await db.run(
+    `INSERT INTO notif_notifications (
       id, organization_id, recipient_user_id, recipient_email, event_type, subject, body_preview,
       status, provider, idempotency_key, is_read, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     'notif_seed_1',
     'org_apex',
     'usr_hm_apex',
@@ -1212,11 +1242,11 @@ export function seedEnterpriseDatabase(db: DatabaseSync): void {
   );
 
   // Audit Log Seeds
-  const insertAudit = db.prepare(`
+  const insertAuditSql = `
     INSERT INTO audit_logs (id, organization_id, actor_id, actor_email, action, resource_type, resource_id, correlation_id, metadata_json, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  insertAudit.run('aud_1', 'org_apex', 'usr_super', 'superadmin@talentgrid.io', 'organization.created', 'organization', 'org_apex', 'cor_seed_001', JSON.stringify({ name: 'Apex Cloud Systems' }), now);
-  insertAudit.run('aud_2', 'org_apex', 'usr_hm_apex', 'hm@apexcloud.io', 'selection_criteria.created', 'selection_criteria', 'crit_devops_sr', 'cor_seed_002', JSON.stringify({ version: 1, overallPassingScore: 75 }), now);
-  insertAudit.run('aud_3', 'org_apex', 'usr_int_apex', 'interviewer@apexcloud.io', 'assessment.scorecard_submitted', 'interview', 'int_done_rohan', 'cor_seed_003', JSON.stringify({ weightedPercentage: 81.25, recommendation: 'Strong Hire' }), yesterdayEnd);
+  `;
+  await db.run(insertAuditSql, 'aud_1', 'org_apex', 'usr_super', 'superadmin@talentgrid.io', 'organization.created', 'organization', 'org_apex', 'cor_seed_001', JSON.stringify({ name: 'Apex Cloud Systems' }), now);
+  await db.run(insertAuditSql, 'aud_2', 'org_apex', 'usr_hm_apex', 'hm@apexcloud.io', 'selection_criteria.created', 'selection_criteria', 'crit_devops_sr', 'cor_seed_002', JSON.stringify({ version: 1, overallPassingScore: 75 }), now);
+  await db.run(insertAuditSql, 'aud_3', 'org_apex', 'usr_int_apex', 'interviewer@apexcloud.io', 'assessment.scorecard_submitted', 'interview', 'int_done_rohan', 'cor_seed_003', JSON.stringify({ weightedPercentage: 81.25, recommendation: 'Strong Hire' }), yesterdayEnd);
 }

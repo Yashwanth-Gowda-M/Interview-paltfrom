@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
-import express from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { AppDatabase } from '../../database/runtime-db.ts';
 import {
   PublishQuestionSchema,
   SubmitCandidateAnswerSchema,
@@ -8,6 +7,7 @@ import {
 } from '../../packages/validation/index.ts';
 import {
   appendAuditLog,
+  createServiceRouter,
   sendError,
   sendOk,
   writeOutboxEvent,
@@ -25,8 +25,8 @@ export function sanitizeSnapshotForRole(snapshotJson: string, isCandidate: boole
   return safe;
 }
 
-export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?: RoomBroadcaster) {
-  const router = express.Router();
+export function createQuestionDeliveryRouter(db: AppDatabase, broadcastToRoom?: RoomBroadcaster) {
+  const router = createServiceRouter();
   const svc = 'question-delivery-service';
 
   router.get('/health', (_req, res) => {
@@ -34,30 +34,29 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
   });
 
   // Fetch complete synchronized room state (supports candidate reconnection & state restore)
-  router.get('/:interviewId/state', (req: GatewayRequest, res) => {
+  router.get('/:interviewId/state', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     const interviewId = req.params.interviewId;
     const isCandidate = ctx.roleCode === RoleCode.CANDIDATE;
 
-    const interview = db
-      .prepare('SELECT id, organization_id, status, candidate_id FROM int_interviews WHERE id = ? AND organization_id = ?')
-      .get(interviewId, ctx.organizationId) as
-      | { id: string; organization_id: string; status: string; candidate_id: string }
-      | undefined;
+    const interview = await db.get<{ id: string; organization_id: string; status: string; candidate_id: string }>(
+      'SELECT id, organization_id, status, candidate_id FROM int_interviews WHERE id = ? AND organization_id = ?',
+      interviewId,
+      ctx.organizationId,
+    );
     if (!interview) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Interview not found');
 
     if (isCandidate) {
-      const cand = db.prepare('SELECT email FROM cand_candidates WHERE id = ?').get(interview.candidate_id) as
-        | { email: string }
-        | undefined;
+      const cand = await db.get<{ email: string }>('SELECT email FROM cand_candidates WHERE id = ?', interview.candidate_id);
       if (!cand || cand.email !== ctx.email) {
         return sendError(res, req, svc, 403, 'FORBIDDEN', 'Unauthorized interview room access');
       }
     }
 
-    const publishedRaw = db
-      .prepare('SELECT * FROM qd_published_questions WHERE interview_id = ? ORDER BY sort_order ASC, published_at ASC')
-      .all(interviewId) as Array<Record<string, unknown>>;
+    const publishedRaw = await db.all<Record<string, unknown>>(
+      'SELECT * FROM qd_published_questions WHERE interview_id = ? ORDER BY sort_order ASC, published_at ASC',
+      interviewId,
+    );
 
     // Enforce API-level candidate visibility restrictions
     const publishedQuestions = publishedRaw
@@ -70,27 +69,26 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
 
     const queue = isCandidate
       ? []
-      : db
-          .prepare(
-            `SELECT qq.*, q.title, q.module, q.topic, q.difficulty, q.question_type, q.max_marks, q.expected_duration_seconds
-             FROM qd_queues qq
-             JOIN qb_questions q ON q.id = qq.question_id
-             WHERE qq.interview_id = ? AND qq.status = 'Queued'
-             ORDER BY qq.sort_order ASC`,
-          )
-          .all(interviewId);
+      : await db.all(
+          `SELECT qq.*, q.title, q.module, q.topic, q.difficulty, q.question_type, q.max_marks, q.expected_duration_seconds
+           FROM qd_queues qq
+           JOIN qb_questions q ON q.id = qq.question_id
+           WHERE qq.interview_id = ? AND qq.status = 'Queued'
+           ORDER BY qq.sort_order ASC`,
+          interviewId,
+        );
 
-    const answers = db
-      .prepare('SELECT * FROM qd_candidate_answers WHERE interview_id = ?')
-      .all(interviewId);
+    const answers = await db.all('SELECT * FROM qd_candidate_answers WHERE interview_id = ?', interviewId);
 
-    const codeSubmissions = db
-      .prepare('SELECT * FROM qd_code_submissions WHERE interview_id = ? ORDER BY created_at DESC LIMIT 30')
-      .all(interviewId);
+    const codeSubmissions = await db.all(
+      'SELECT * FROM qd_code_submissions WHERE interview_id = ? ORDER BY created_at DESC LIMIT 30',
+      interviewId,
+    );
 
-    const chatMessages = db
-      .prepare('SELECT * FROM qd_chat_messages WHERE interview_id = ? ORDER BY created_at ASC LIMIT 100')
-      .all(interviewId);
+    const chatMessages = await db.all(
+      'SELECT * FROM qd_chat_messages WHERE interview_id = ? ORDER BY created_at ASC LIMIT 100',
+      interviewId,
+    );
 
     return sendOk(res, req, svc, {
       interviewId,
@@ -104,7 +102,7 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
   });
 
   // Publish immediately or add to queue
-  router.post('/:interviewId/publish', (req: GatewayRequest, res) => {
+  router.post('/:interviewId/publish', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (ctx.roleCode === RoleCode.CANDIDATE || !hasPermission(ctx.permissions, 'interview:conduct')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Only authorized interviewers can publish questions');
@@ -116,9 +114,11 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
     }
 
     const interviewId = req.params.interviewId;
-    const interview = db
-      .prepare('SELECT id, organization_id FROM int_interviews WHERE id = ? AND organization_id = ?')
-      .get(interviewId, ctx.organizationId);
+    const interview = await db.get(
+      'SELECT id, organization_id FROM int_interviews WHERE id = ? AND organization_id = ?',
+      interviewId,
+      ctx.organizationId,
+    );
     if (!interview) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Interview not found');
 
     const d = parsed.data;
@@ -128,9 +128,11 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
     let sourceQuestionId: string | null = null;
 
     if (d.questionId) {
-      const q = db
-        .prepare('SELECT * FROM qb_questions WHERE id = ? AND organization_id = ? AND deleted_at IS NULL')
-        .get(d.questionId, ctx.organizationId) as Record<string, unknown> | undefined;
+      const q = await db.get<Record<string, unknown>>(
+        'SELECT * FROM qb_questions WHERE id = ? AND organization_id = ? AND deleted_at IS NULL',
+        d.questionId,
+        ctx.organizationId,
+      );
       if (!q) return sendError(res, req, svc, 404, 'QUESTION_NOT_FOUND', 'Question not found in organization');
 
       sourceQuestionId = String(q.id);
@@ -186,14 +188,23 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
       if (!sourceQuestionId) {
         return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'Only saved bank questions can be queued');
       }
-      const maxOrder = db
-        .prepare('SELECT COALESCE(MAX(sort_order), 0) as m FROM qd_queues WHERE interview_id = ?')
-        .get(interviewId) as { m: number };
+      const maxOrder = await db.get<{ m: number }>(
+        'SELECT COALESCE(MAX(sort_order), 0) as m FROM qd_queues WHERE interview_id = ?',
+        interviewId,
+      );
       const qId = `qq_${crypto.randomUUID().slice(0, 8)}`;
-      db.prepare(`
-        INSERT INTO qd_queues (id, organization_id, interview_id, question_id, sort_order, is_mandatory, status, added_by, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, 'Queued', ?, ?)
-      `).run(qId, ctx.organizationId, interviewId, sourceQuestionId, maxOrder.m + 1, snapshot.isMandatory ? 1 : 0, ctx.userId, now);
+      await db.run(
+        `INSERT INTO qd_queues (id, organization_id, interview_id, question_id, sort_order, is_mandatory, status, added_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'Queued', ?, ?)`,
+        qId,
+        ctx.organizationId,
+        interviewId,
+        sourceQuestionId,
+        Number(maxOrder?.m ?? 0) + 1,
+        snapshot.isMandatory ? 1 : 0,
+        ctx.userId,
+        now,
+      );
 
       broadcastToRoom?.(interviewId, { type: 'queue:updated', payload: { interviewId } });
       return sendOk(res, req, svc, { queuedId: qId }, undefined, 201);
@@ -201,17 +212,17 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
 
     // Publish immediately with immutable snapshot
     const pqId = `pq_${crypto.randomUUID().slice(0, 8)}`;
-    const maxSort = db
-      .prepare('SELECT COALESCE(MAX(sort_order), 0) as m FROM qd_published_questions WHERE interview_id = ?')
-      .get(interviewId) as { m: number };
+    const maxSort = await db.get<{ m: number }>(
+      'SELECT COALESCE(MAX(sort_order), 0) as m FROM qd_published_questions WHERE interview_id = ?',
+      interviewId,
+    );
 
-    db.prepare(`
-      INSERT INTO qd_published_questions (
+    await db.run(
+      `INSERT INTO qd_published_questions (
         id, organization_id, interview_id, source_question_id, parent_published_id, snapshot_json,
         module, topic, difficulty, question_type, max_marks, weightage, expected_duration_seconds,
         is_mandatory, is_critical, status, published_by, published_at, timer_started_at, sort_order
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Published', ?, ?, ?, ?)
-    `).run(
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Published', ?, ?, ?, ?)`,
       pqId,
       ctx.organizationId,
       interviewId,
@@ -230,23 +241,31 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
       ctx.userId,
       now,
       now,
-      maxSort.m + 1,
+      Number(maxSort?.m ?? 0) + 1,
     );
 
     if (sourceQuestionId) {
-      db.prepare('UPDATE qb_questions SET interview_frequency = interview_frequency + 1 WHERE id = ?').run(sourceQuestionId);
-      db.prepare("UPDATE qd_queues SET status = 'Published' WHERE interview_id = ? AND question_id = ? AND status = 'Queued'").run(
+      await db.run('UPDATE qb_questions SET interview_frequency = interview_frequency + 1 WHERE id = ?', sourceQuestionId);
+      await db.run(
+        "UPDATE qd_queues SET status = 'Published' WHERE interview_id = ? AND question_id = ? AND status = 'Queued'",
         interviewId,
         sourceQuestionId,
       );
     }
 
-    db.prepare(`
-      INSERT INTO qd_events (id, organization_id, interview_id, published_question_id, event_type, actor_id, metadata_json, created_at)
-      VALUES (?, ?, ?, ?, 'question.published', ?, ?, ?)
-    `).run(`qde_${crypto.randomUUID().slice(0, 8)}`, ctx.organizationId, interviewId, pqId, ctx.userId, JSON.stringify({ title: snapshot.title }), now);
+    await db.run(
+      `INSERT INTO qd_events (id, organization_id, interview_id, published_question_id, event_type, actor_id, metadata_json, created_at)
+       VALUES (?, ?, ?, ?, 'question.published', ?, ?, ?)`,
+      `qde_${crypto.randomUUID().slice(0, 8)}`,
+      ctx.organizationId,
+      interviewId,
+      pqId,
+      ctx.userId,
+      JSON.stringify({ title: snapshot.title }),
+      now,
+    );
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -257,7 +276,7 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
       metadata: { interviewId, sourceQuestionId },
     });
 
-    writeOutboxEvent(db, {
+    await writeOutboxEvent(db, {
       eventName: 'question.published',
       organizationId: ctx.organizationId,
       correlationId: req.correlationId || 'cor_unknown',
@@ -265,7 +284,7 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
       payload: { interviewId, publishedQuestionId: pqId },
     });
 
-    const createdRow = db.prepare('SELECT * FROM qd_published_questions WHERE id = ?').get(pqId) as Record<string, unknown>;
+    const createdRow = (await db.get<Record<string, unknown>>('SELECT * FROM qd_published_questions WHERE id = ?', pqId))!;
     // Broadcast candidate-safe payload over WebSocket; interviewers fetch/merge full snapshot via state sync
     broadcastToRoom?.(interviewId, {
       type: 'question:published',
@@ -293,21 +312,23 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
   });
 
   // Update queue order or publish next from queue
-  router.post('/:interviewId/publish-next', (req: GatewayRequest, res) => {
+  router.post('/:interviewId/publish-next', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (ctx.roleCode === RoleCode.CANDIDATE || !hasPermission(ctx.permissions, 'interview:conduct')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Unauthorized');
     }
-    const nextItem = db
-      .prepare("SELECT * FROM qd_queues WHERE interview_id = ? AND organization_id = ? AND status = 'Queued' ORDER BY sort_order ASC LIMIT 1")
-      .get(req.params.interviewId, ctx.organizationId) as { id: string; question_id: string; is_mandatory: number } | undefined;
+    const nextItem = await db.get<{ id: string; question_id: string; is_mandatory: number }>(
+      "SELECT * FROM qd_queues WHERE interview_id = ? AND organization_id = ? AND status = 'Queued' ORDER BY sort_order ASC LIMIT 1",
+      req.params.interviewId,
+      ctx.organizationId,
+    );
 
     if (!nextItem) {
       return sendError(res, req, svc, 404, 'QUEUE_EMPTY', 'No queued questions remaining');
     }
 
     req.body = { questionId: nextItem.question_id, mode: 'publish_now', isMandatory: Boolean(nextItem.is_mandatory) };
-    const q = db.prepare('SELECT * FROM qb_questions WHERE id = ?').get(nextItem.question_id) as Record<string, unknown>;
+    const q = (await db.get<Record<string, unknown>>('SELECT * FROM qb_questions WHERE id = ?', nextItem.question_id))!;
     const now = new Date().toISOString();
     const pqId = `pq_${crypto.randomUUID().slice(0, 8)}`;
     const snapshot = {
@@ -325,17 +346,17 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
       codeSnippet: q.code_snippet || '',
       codeLanguage: q.code_language || 'plaintext',
     };
-    const maxSort = db
-      .prepare('SELECT COALESCE(MAX(sort_order), 0) as m FROM qd_published_questions WHERE interview_id = ?')
-      .get(req.params.interviewId) as { m: number };
+    const maxSort = await db.get<{ m: number }>(
+      'SELECT COALESCE(MAX(sort_order), 0) as m FROM qd_published_questions WHERE interview_id = ?',
+      req.params.interviewId,
+    );
 
-    db.prepare(`
-      INSERT INTO qd_published_questions (
+    await db.run(
+      `INSERT INTO qd_published_questions (
         id, organization_id, interview_id, source_question_id, snapshot_json,
         module, topic, difficulty, question_type, max_marks, weightage, expected_duration_seconds,
         is_mandatory, is_critical, status, published_by, published_at, timer_started_at, sort_order
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Published', ?, ?, ?, ?)
-    `).run(
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Published', ?, ?, ?, ?)`,
       pqId,
       ctx.organizationId,
       req.params.interviewId,
@@ -348,17 +369,17 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
       Number(q.max_marks),
       Number(q.weightage || 1),
       Number(q.expected_duration_seconds || 300),
-      nextItem.is_mandatory,
+      Number(nextItem.is_mandatory || 0),
       Number(q.is_critical || 0),
       ctx.userId,
       now,
       now,
-      maxSort.m + 1,
+      Number(maxSort?.m ?? 0) + 1,
     );
-    db.prepare("UPDATE qd_queues SET status = 'Published' WHERE id = ?").run(nextItem.id);
-    db.prepare('UPDATE qb_questions SET interview_frequency = interview_frequency + 1 WHERE id = ?').run(nextItem.question_id);
+    await db.run("UPDATE qd_queues SET status = 'Published' WHERE id = ?", nextItem.id);
+    await db.run('UPDATE qb_questions SET interview_frequency = interview_frequency + 1 WHERE id = ?', nextItem.question_id);
 
-    const createdRow = db.prepare('SELECT * FROM qd_published_questions WHERE id = ?').get(pqId) as Record<string, unknown>;
+    const createdRow = (await db.get<Record<string, unknown>>('SELECT * FROM qd_published_questions WHERE id = ?', pqId))!;
     broadcastToRoom?.(req.params.interviewId, {
       type: 'question:published',
       payload: {
@@ -372,16 +393,19 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
   });
 
   // Update status / timer (acknowledge, answering, pause timer, extend, skip, withdraw)
-  router.patch('/:interviewId/published/:pqId', (req: GatewayRequest, res) => {
+  router.patch('/:interviewId/published/:pqId', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     const parsed = UpdateDeliveryStatusSchema.safeParse(req.body);
     if (!parsed.success) {
       return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'Invalid delivery status payload', parsed.error.flatten());
     }
 
-    const pq = db
-      .prepare('SELECT * FROM qd_published_questions WHERE id = ? AND interview_id = ? AND organization_id = ?')
-      .get(req.params.pqId, req.params.interviewId, ctx.organizationId) as Record<string, unknown> | undefined;
+    const pq = await db.get<Record<string, unknown>>(
+      'SELECT * FROM qd_published_questions WHERE id = ? AND interview_id = ? AND organization_id = ?',
+      req.params.pqId,
+      req.params.interviewId,
+      ctx.organizationId,
+    );
     if (!pq) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Published question not found');
 
     const isCandidate = ctx.roleCode === RoleCode.CANDIDATE;
@@ -391,19 +415,25 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
     }
 
     const now = new Date().toISOString();
-    db.prepare(`
-      UPDATE qd_published_questions SET
+    await db.run(
+      `UPDATE qd_published_questions SET
         status = ?,
         extended_seconds = extended_seconds + ?,
         acknowledged_at = CASE WHEN ? = 'Acknowledged' AND acknowledged_at IS NULL THEN ? ELSE acknowledged_at END,
         answered_at = CASE WHEN ? = 'Answered' AND answered_at IS NULL THEN ? ELSE answered_at END
-      WHERE id = ?
-    `).run(status, extendSeconds || 0, status, now, status, now, req.params.pqId);
+      WHERE id = ?`,
+      status,
+      extendSeconds || 0,
+      status,
+      now,
+      status,
+      now,
+      req.params.pqId,
+    );
 
-    db.prepare(`
-      INSERT INTO qd_events (id, organization_id, interview_id, published_question_id, event_type, actor_id, metadata_json, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
+    await db.run(
+      `INSERT INTO qd_events (id, organization_id, interview_id, published_question_id, event_type, actor_id, metadata_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       `qde_${crypto.randomUUID().slice(0, 8)}`,
       ctx.organizationId,
       req.params.interviewId,
@@ -423,7 +453,7 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
   });
 
   // Candidate Answer & Code Editor Submission + Autosave + History
-  router.post('/:interviewId/answer', (req: GatewayRequest, res) => {
+  router.post('/:interviewId/answer', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     const parsed = SubmitCandidateAnswerSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -432,13 +462,15 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
 
     const d = parsed.data;
     const now = new Date().toISOString();
-    const interview = db
-      .prepare('SELECT candidate_id FROM int_interviews WHERE id = ? AND organization_id = ?')
-      .get(req.params.interviewId, ctx.organizationId) as { candidate_id: string } | undefined;
+    const interview = await db.get<{ candidate_id: string }>(
+      'SELECT candidate_id FROM int_interviews WHERE id = ? AND organization_id = ?',
+      req.params.interviewId,
+      ctx.organizationId,
+    );
     if (!interview) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Interview not found');
 
-    db.prepare(`
-      INSERT INTO qd_candidate_answers (
+    await db.run(
+      `INSERT INTO qd_candidate_answers (
         id, organization_id, interview_id, published_question_id, candidate_id,
         answer_text, code_content, code_language, is_final, submitted_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -447,8 +479,7 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
         code_content = COALESCE(excluded.code_content, qd_candidate_answers.code_content),
         code_language = COALESCE(excluded.code_language, qd_candidate_answers.code_language),
         is_final = excluded.is_final,
-        updated_at = excluded.updated_at
-    `).run(
+        updated_at = excluded.updated_at`,
       `ans_${crypto.randomUUID().slice(0, 8)}`,
       ctx.organizationId,
       req.params.interviewId,
@@ -463,10 +494,9 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
     );
 
     if (d.codeContent !== undefined) {
-      db.prepare(`
-        INSERT INTO qd_code_submissions (id, organization_id, interview_id, published_question_id, candidate_id, language, code_content, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
+      await db.run(
+        `INSERT INTO qd_code_submissions (id, organization_id, interview_id, published_question_id, candidate_id, language, code_content, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         `code_${crypto.randomUUID().slice(0, 8)}`,
         ctx.organizationId,
         req.params.interviewId,
@@ -479,7 +509,8 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
     }
 
     if (d.isFinal) {
-      db.prepare("UPDATE qd_published_questions SET status = 'Answered', answered_at = ? WHERE id = ?").run(
+      await db.run(
+        "UPDATE qd_published_questions SET status = 'Answered', answered_at = ? WHERE id = ?",
         now,
         d.publishedQuestionId,
       );
@@ -501,7 +532,7 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
   });
 
   // Live room chat message persistence + broadcast
-  router.post('/:interviewId/chat', (req: GatewayRequest, res) => {
+  router.post('/:interviewId/chat', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     const text = String((req.body as { message?: string })?.message || '').trim();
     if (!text || text.length > 2000) {
@@ -510,12 +541,20 @@ export function createQuestionDeliveryRouter(db: DatabaseSync, broadcastToRoom?:
 
     const id = `msg_${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
-    db.prepare(`
-      INSERT INTO qd_chat_messages (id, organization_id, interview_id, sender_id, sender_name, sender_role, message_text, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, ctx.organizationId, req.params.interviewId, ctx.userId, ctx.fullName, ctx.roleCode, text, now);
+    await db.run(
+      `INSERT INTO qd_chat_messages (id, organization_id, interview_id, sender_id, sender_name, sender_role, message_text, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      ctx.organizationId,
+      req.params.interviewId,
+      ctx.userId,
+      ctx.fullName,
+      ctx.roleCode,
+      text,
+      now,
+    );
 
-    const msg = db.prepare('SELECT * FROM qd_chat_messages WHERE id = ?').get(id);
+    const msg = await db.get('SELECT * FROM qd_chat_messages WHERE id = ?', id);
     broadcastToRoom?.(req.params.interviewId, { type: 'chat:message', payload: msg });
     return sendOk(res, req, svc, { message: msg }, undefined, 201);
   });

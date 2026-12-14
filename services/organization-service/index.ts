@@ -1,47 +1,51 @@
 import crypto from 'node:crypto';
-import express from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { AppDatabase } from '../../database/runtime-db.ts';
 import { DEFAULT_GRADING_SCALE } from '../../packages/configuration/index.ts';
 import {
   CreateDepartmentSchema,
   CreateOrganizationSchema,
   UpdateOrganizationSchema,
 } from '../../packages/validation/index.ts';
-import { appendAuditLog, sendError, sendOk, writeOutboxEvent, type GatewayRequest } from '../../packages/api-client/service-kit.ts';
+import {
+  appendAuditLog,
+  createServiceRouter,
+  sendError,
+  sendOk,
+  writeOutboxEvent,
+  type GatewayRequest,
+} from '../../packages/api-client/service-kit.ts';
 import { hasPermission } from '../../packages/security/index.ts';
 
-export function createOrganizationRouter(db: DatabaseSync) {
-  const router = express.Router();
+export function createOrganizationRouter(db: AppDatabase) {
+  const router = createServiceRouter();
   const svc = 'organization-service';
 
   router.get('/health', (_req, res) => {
     res.json({ service: svc, status: 'healthy', schema: 'organization' });
   });
 
-  router.get('/', (req: GatewayRequest, res) => {
+  router.get('/', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     const orgs = ctx.isSuperAdmin
-      ? db.prepare('SELECT * FROM org_organizations ORDER BY created_at DESC').all()
-      : db
-          .prepare(
-            `SELECT o.* FROM org_organizations o
-             JOIN org_memberships m ON m.organization_id = o.id
-             WHERE m.user_id = ? AND m.is_active = 1`,
-          )
-          .all(ctx.userId);
+      ? await db.all('SELECT * FROM org_organizations ORDER BY created_at DESC')
+      : await db.all(
+          `SELECT o.* FROM org_organizations o
+           JOIN org_memberships m ON m.organization_id = o.id
+           WHERE m.user_id = ? AND m.is_active = 1`,
+          ctx.userId,
+        );
 
-    const departments = db
-      .prepare('SELECT * FROM org_departments WHERE organization_id = ? ORDER BY name ASC')
-      .all(ctx.organizationId);
+    const departments = await db.all(
+      'SELECT * FROM org_departments WHERE organization_id = ? ORDER BY name ASC',
+      ctx.organizationId,
+    );
 
-    const settings = db
-      .prepare('SELECT * FROM org_settings WHERE organization_id = ?')
-      .get(ctx.organizationId);
+    const settings = await db.get('SELECT * FROM org_settings WHERE organization_id = ?', ctx.organizationId);
 
     return sendOk(res, req, svc, { organizations: orgs, departments, settings });
   });
 
-  router.post('/', (req: GatewayRequest, res) => {
+  router.post('/', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!ctx.isSuperAdmin && !hasPermission(ctx.permissions, 'platform:manage')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Only Super Admin can create organizations');
@@ -53,7 +57,7 @@ export function createOrganizationRouter(db: DatabaseSync) {
     }
 
     const data = parsed.data;
-    const existing = db.prepare('SELECT id FROM org_organizations WHERE slug = ?').get(data.slug);
+    const existing = await db.get('SELECT id FROM org_organizations WHERE slug = ?', data.slug);
     if (existing) {
       return sendError(res, req, svc, 409, 'DUPLICATE_SLUG', 'Organization slug already exists');
     }
@@ -66,23 +70,40 @@ export function createOrganizationRouter(db: DatabaseSync) {
       .map((w) => w[0]?.toUpperCase() || '')
       .join('');
 
-    db.prepare(`
-      INSERT INTO org_organizations (id, name, slug, industry, primary_color, logo_text, timezone, is_active, data_retention_days, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-    `).run(id, data.name, data.slug, data.industry, data.primaryColor, logoText || 'ORG', data.timezone, data.dataRetentionDays, now, now);
+    await db.run(
+      `INSERT INTO org_organizations (id, name, slug, industry, primary_color, logo_text, timezone, is_active, data_retention_days, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+      id,
+      data.name,
+      data.slug,
+      data.industry,
+      data.primaryColor,
+      logoText || 'ORG',
+      data.timezone,
+      data.dataRetentionDays,
+      now,
+      now,
+    );
 
-    db.prepare(`
-      INSERT INTO org_settings (organization_id, grading_scale_json, blind_panel_evaluation, recording_enabled, otp_expiry_minutes, updated_at)
-      VALUES (?, ?, 0, 0, 10, ?)
-    `).run(id, JSON.stringify(DEFAULT_GRADING_SCALE), now);
+    await db.run(
+      `INSERT INTO org_settings (organization_id, grading_scale_json, blind_panel_evaluation, recording_enabled, otp_expiry_minutes, updated_at)
+       VALUES (?, ?, 0, 0, 10, ?)`,
+      id,
+      JSON.stringify(DEFAULT_GRADING_SCALE),
+      now,
+    );
 
-    // Grant creator super membership so they can immediately manage it
-    db.prepare(`
-      INSERT OR IGNORE INTO org_memberships (id, organization_id, user_id, role_code, is_active, created_at)
-      VALUES (?, ?, ?, 'ORG_ADMIN', 1, ?)
-    `).run(`mem_${crypto.randomUUID()}`, id, ctx.userId, now);
+    // Grant creator membership so they can immediately manage it
+    await db.run(
+      `INSERT OR IGNORE INTO org_memberships (id, organization_id, user_id, role_code, is_active, created_at)
+       VALUES (?, ?, ?, 'ORG_ADMIN', 1, ?)`,
+      `mem_${crypto.randomUUID()}`,
+      id,
+      ctx.userId,
+      now,
+    );
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: id,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -93,7 +114,7 @@ export function createOrganizationRouter(db: DatabaseSync) {
       metadata: { name: data.name, slug: data.slug },
     });
 
-    writeOutboxEvent(db, {
+    await writeOutboxEvent(db, {
       eventName: 'organization.created',
       organizationId: id,
       correlationId: req.correlationId || 'cor_unknown',
@@ -101,11 +122,11 @@ export function createOrganizationRouter(db: DatabaseSync) {
       payload: { organizationId: id, name: data.name },
     });
 
-    const created = db.prepare('SELECT * FROM org_organizations WHERE id = ?').get(id);
+    const created = await db.get('SELECT * FROM org_organizations WHERE id = ?', id);
     return sendOk(res, req, svc, { organization: created }, undefined, 201);
   });
 
-  router.patch('/:id', (req: GatewayRequest, res) => {
+  router.patch('/:id', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     const targetId = req.params.id;
     if (!ctx.isSuperAdmin && (targetId !== ctx.organizationId || !hasPermission(ctx.permissions, 'org:write'))) {
@@ -117,13 +138,13 @@ export function createOrganizationRouter(db: DatabaseSync) {
       return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'Invalid organization update', parsed.error.flatten());
     }
 
-    const current = db.prepare('SELECT * FROM org_organizations WHERE id = ?').get(targetId) as Record<string, unknown> | undefined;
+    const current = await db.get<Record<string, unknown>>('SELECT * FROM org_organizations WHERE id = ?', targetId);
     if (!current) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Organization not found');
 
     const d = parsed.data;
     const now = new Date().toISOString();
-    db.prepare(`
-      UPDATE org_organizations SET
+    await db.run(
+      `UPDATE org_organizations SET
         name = COALESCE(?, name),
         industry = COALESCE(?, industry),
         primary_color = COALESCE(?, primary_color),
@@ -131,8 +152,7 @@ export function createOrganizationRouter(db: DatabaseSync) {
         is_active = COALESCE(?, is_active),
         data_retention_days = COALESCE(?, data_retention_days),
         updated_at = ?
-      WHERE id = ?
-    `).run(
+       WHERE id = ?`,
       d.name ?? null,
       d.industry ?? null,
       d.primaryColor ?? null,
@@ -144,13 +164,12 @@ export function createOrganizationRouter(db: DatabaseSync) {
     );
 
     if (d.blindPanelEvaluation !== undefined || d.recordingEnabled !== undefined) {
-      db.prepare(`
-        UPDATE org_settings SET
+      await db.run(
+        `UPDATE org_settings SET
           blind_panel_evaluation = COALESCE(?, blind_panel_evaluation),
           recording_enabled = COALESCE(?, recording_enabled),
           updated_at = ?
-        WHERE organization_id = ?
-      `).run(
+         WHERE organization_id = ?`,
         d.blindPanelEvaluation !== undefined ? (d.blindPanelEvaluation ? 1 : 0) : null,
         d.recordingEnabled !== undefined ? (d.recordingEnabled ? 1 : 0) : null,
         now,
@@ -158,7 +177,7 @@ export function createOrganizationRouter(db: DatabaseSync) {
       );
     }
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: targetId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -169,11 +188,11 @@ export function createOrganizationRouter(db: DatabaseSync) {
       metadata: d as Record<string, unknown>,
     });
 
-    const updated = db.prepare('SELECT * FROM org_organizations WHERE id = ?').get(targetId);
+    const updated = await db.get('SELECT * FROM org_organizations WHERE id = ?', targetId);
     return sendOk(res, req, svc, { organization: updated });
   });
 
-  router.post('/departments', (req: GatewayRequest, res) => {
+  router.post('/departments', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'org:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing org:write permission');
@@ -184,12 +203,18 @@ export function createOrganizationRouter(db: DatabaseSync) {
     }
     const id = `dept_${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
-    db.prepare(`
-      INSERT INTO org_departments (id, organization_id, name, code, head_user_id, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(id, ctx.organizationId, parsed.data.name, parsed.data.code.toUpperCase(), parsed.data.headUserId || null, now);
+    await db.run(
+      `INSERT INTO org_departments (id, organization_id, name, code, head_user_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      id,
+      ctx.organizationId,
+      parsed.data.name,
+      parsed.data.code.toUpperCase(),
+      parsed.data.headUserId || null,
+      now,
+    );
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -200,23 +225,27 @@ export function createOrganizationRouter(db: DatabaseSync) {
       metadata: { name: parsed.data.name },
     });
 
-    return sendOk(res, req, svc, { department: db.prepare('SELECT * FROM org_departments WHERE id = ?').get(id) }, undefined, 201);
+    return sendOk(res, req, svc, { department: await db.get('SELECT * FROM org_departments WHERE id = ?', id) }, undefined, 201);
   });
 
-  router.patch('/departments/:id', (req: GatewayRequest, res) => {
+  router.patch('/departments/:id', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'org:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing org:write permission');
     }
     const { name, code } = req.body as { name?: string; code?: string };
-    db.prepare(`
-      UPDATE org_departments SET
+    await db.run(
+      `UPDATE org_departments SET
         name = COALESCE(?, name),
         code = COALESCE(?, code)
-      WHERE id = ? AND organization_id = ?
-    `).run(name?.trim() || null, code?.trim().toUpperCase() || null, req.params.id, ctx.organizationId);
+       WHERE id = ? AND organization_id = ?`,
+      name?.trim() || null,
+      code?.trim().toUpperCase() || null,
+      req.params.id,
+      ctx.organizationId,
+    );
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -226,16 +255,16 @@ export function createOrganizationRouter(db: DatabaseSync) {
       correlationId: req.correlationId || 'cor_unknown',
     });
 
-    return sendOk(res, req, svc, { department: db.prepare('SELECT * FROM org_departments WHERE id = ?').get(req.params.id) });
+    return sendOk(res, req, svc, { department: await db.get('SELECT * FROM org_departments WHERE id = ?', req.params.id) });
   });
 
-  router.delete('/departments/:id', (req: GatewayRequest, res) => {
+  router.delete('/departments/:id', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'org:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing org:write permission');
     }
-    db.prepare('DELETE FROM org_departments WHERE id = ? AND organization_id = ?').run(req.params.id, ctx.organizationId);
-    appendAuditLog(db, {
+    await db.run('DELETE FROM org_departments WHERE id = ? AND organization_id = ?', req.params.id, ctx.organizationId);
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -247,7 +276,7 @@ export function createOrganizationRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { deleted: true, id: req.params.id });
   });
 
-  router.put('/settings/grading-scale', (req: GatewayRequest, res) => {
+  router.put('/settings/grading-scale', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'org:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing org:write permission');
@@ -257,7 +286,8 @@ export function createOrganizationRouter(db: DatabaseSync) {
       return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'gradingScale array is required');
     }
     const now = new Date().toISOString();
-    db.prepare('UPDATE org_settings SET grading_scale_json = ?, updated_at = ? WHERE organization_id = ?').run(
+    await db.run(
+      'UPDATE org_settings SET grading_scale_json = ?, updated_at = ? WHERE organization_id = ?',
       JSON.stringify(gradingScale),
       now,
       ctx.organizationId,

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
-import express from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type express from 'express';
+import type { AppDatabase } from '../../database/runtime-db.ts';
 import { DEFAULT_GRADING_SCALE, getRuntimeConfig, ROLE_PERMISSION_DEFAULTS } from '../../packages/configuration/index.ts';
 import {
   buildTotpUri,
@@ -22,6 +22,7 @@ import {
 import {
   appendAuditLog,
   appendSecurityEvent,
+  createServiceRouter,
   sendError,
   sendOk,
   writeOutboxEvent,
@@ -32,51 +33,47 @@ import { dispatchTransactionalEmail } from '../notification-service/index.ts';
 
 export const SESSION_COOKIE_NAME = 'tg_session';
 
-export function buildAuthContext(db: DatabaseSync, sessionToken: string): AuthenticatedContext | null {
+export async function buildAuthContext(db: AppDatabase, sessionToken: string): Promise<AuthenticatedContext | null> {
   if (!sessionToken) return null;
   const tokenHash = hashToken(sessionToken);
-  const session = db
-    .prepare(
-      `SELECT s.id as session_id, s.user_id, s.active_organization_id, s.expires_at, s.revoked_at,
-              u.email, u.full_name, u.is_active, u.is_super_admin
-       FROM identity_sessions s
-       JOIN identity_users u ON u.id = s.user_id
-       WHERE s.token_hash = ?`,
-    )
-    .get(tokenHash) as
-    | {
-        session_id: string;
-        user_id: string;
-        active_organization_id: string;
-        expires_at: string;
-        revoked_at: string | null;
-        email: string;
-        full_name: string;
-        is_active: number;
-        is_super_admin: number;
-      }
-    | undefined;
+  const session = await db.get<{
+    session_id: string;
+    user_id: string;
+    active_organization_id: string;
+    expires_at: string;
+    revoked_at: string | null;
+    email: string;
+    full_name: string;
+    is_active: number;
+    is_super_admin: number;
+  }>(
+    `SELECT s.id as session_id, s.user_id, s.active_organization_id, s.expires_at, s.revoked_at,
+            u.email, u.full_name, u.is_active, u.is_super_admin
+     FROM identity_sessions s
+     JOIN identity_users u ON u.id = s.user_id
+     WHERE s.token_hash = ?`,
+    tokenHash,
+  );
 
   if (!session || session.revoked_at || !session.is_active) return null;
   if (new Date(session.expires_at).getTime() <= Date.now()) return null;
 
-  const membershipsRaw = db
-    .prepare(
-      `SELECT m.organization_id, m.role_code, o.name as organization_name, o.slug as organization_slug,
-              o.is_active as org_active, d.name as department_name
-       FROM org_memberships m
-       JOIN org_organizations o ON o.id = m.organization_id
-       LEFT JOIN org_departments d ON d.id = m.department_id
-       WHERE m.user_id = ? AND m.is_active = 1`,
-    )
-    .all(session.user_id) as Array<{
+  const membershipsRaw = await db.all<{
     organization_id: string;
     role_code: RoleCode;
     organization_name: string;
     organization_slug: string;
     org_active: number;
     department_name: string | null;
-  }>;
+  }>(
+    `SELECT m.organization_id, m.role_code, o.name as organization_name, o.slug as organization_slug,
+            o.is_active as org_active, d.name as department_name
+     FROM org_memberships m
+     JOIN org_organizations o ON o.id = m.organization_id
+     LEFT JOIN org_departments d ON d.id = m.department_id
+     WHERE m.user_id = ? AND m.is_active = 1`,
+    session.user_id,
+  );
 
   if (membershipsRaw.length === 0 && !session.is_super_admin) return null;
 
@@ -84,9 +81,10 @@ export function buildAuthContext(db: DatabaseSync, sessionToken: string): Authen
     membershipsRaw.find((m) => m.organization_id === session.active_organization_id) || membershipsRaw[0];
 
   const activeOrgId = activeMembership?.organization_id || session.active_organization_id;
-  const orgRow = db
-    .prepare('SELECT id, name, is_active FROM org_organizations WHERE id = ?')
-    .get(activeOrgId) as { id: string; name: string; is_active: number } | undefined;
+  const orgRow = await db.get<{ id: string; name: string; is_active: number }>(
+    'SELECT id, name, is_active FROM org_organizations WHERE id = ?',
+    activeOrgId,
+  );
 
   if (!orgRow || (!orgRow.is_active && !session.is_super_admin)) return null;
 
@@ -94,24 +92,24 @@ export function buildAuthContext(db: DatabaseSync, sessionToken: string): Authen
     ? ('SUPER_ADMIN' as RoleCode)
     : activeMembership?.role_code || ('INTERVIEWER' as RoleCode);
 
-  // Load permissions from DB role_permissions + fallback defaults
-  const dbPerms = db
-    .prepare(
-      `SELECT rp.permission_code
-       FROM authz_role_permissions rp
-       JOIN authz_roles r ON r.id = rp.role_id
-       WHERE r.code = ? AND (r.organization_id IS NULL OR r.organization_id = ?)`,
-    )
-    .all(roleCode, activeOrgId) as Array<{ permission_code: PermissionCode }>;
+  const dbPerms = await db.all<{ permission_code: PermissionCode }>(
+    `SELECT rp.permission_code
+     FROM authz_role_permissions rp
+     JOIN authz_roles r ON r.id = rp.role_id
+     WHERE r.code = ? AND (r.organization_id IS NULL OR r.organization_id = ?)`,
+    roleCode,
+    activeOrgId,
+  );
 
   const permissions =
     dbPerms.length > 0
       ? Array.from(new Set(dbPerms.map((p) => p.permission_code)))
       : ROLE_PERMISSION_DEFAULTS[roleCode] || [];
 
-  const mfaRow = db
-    .prepare('SELECT is_enabled FROM identity_mfa_configurations WHERE user_id = ?')
-    .get(session.user_id) as { is_enabled: number } | undefined;
+  const mfaRow = await db.get<{ is_enabled: number }>(
+    'SELECT is_enabled FROM identity_mfa_configurations WHERE user_id = ?',
+    session.user_id,
+  );
 
   return {
     userId: session.user_id,
@@ -146,8 +144,8 @@ export function setSessionCookie(res: express.Response, token: string, maxAgeMs:
   });
 }
 
-export function createIdentityRouter(db: DatabaseSync) {
-  const router = express.Router();
+export function createIdentityRouter(db: AppDatabase) {
+  const router = createServiceRouter();
   const svc = 'identity-service';
 
   router.get('/health', (_req, res) => {
@@ -155,9 +153,11 @@ export function createIdentityRouter(db: DatabaseSync) {
   });
 
   // Public check: whether first-time workspace setup is needed
-  router.get('/bootstrap-status', (req: GatewayRequest, res) => {
-    const orgCount = (db.prepare('SELECT COUNT(*) as cnt FROM org_organizations').get() as { cnt: number }).cnt;
-    const userCount = (db.prepare('SELECT COUNT(*) as cnt FROM identity_users').get() as { cnt: number }).cnt;
+  router.get('/bootstrap-status', async (req: GatewayRequest, res) => {
+    const orgRow = await db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM org_organizations');
+    const userRow = await db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM identity_users');
+    const orgCount = Number(orgRow?.cnt ?? 0);
+    const userCount = Number(userRow?.cnt ?? 0);
     return sendOk(res, req, svc, {
       needsSetup: orgCount === 0 || userCount === 0,
       resendConfigured: Boolean(getRuntimeConfig().resendApiKey),
@@ -165,10 +165,10 @@ export function createIdentityRouter(db: DatabaseSync) {
   });
 
   // First-time platform & organization bootstrap (only allowed when database has zero users/orgs)
-  router.post('/bootstrap', (req: GatewayRequest, res) => {
-    const orgCount = (db.prepare('SELECT COUNT(*) as cnt FROM org_organizations').get() as { cnt: number }).cnt;
-    const userCount = (db.prepare('SELECT COUNT(*) as cnt FROM identity_users').get() as { cnt: number }).cnt;
-    if (orgCount > 0 && userCount > 0) {
+  router.post('/bootstrap', async (req: GatewayRequest, res) => {
+    const orgRow = await db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM org_organizations');
+    const userRow = await db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM identity_users');
+    if (Number(orgRow?.cnt ?? 0) > 0 && Number(userRow?.cnt ?? 0) > 0) {
       return sendError(res, req, svc, 409, 'ALREADY_BOOTSTRAPPED', 'Platform is already initialized. Sign in with your email OTP.');
     }
 
@@ -188,33 +188,51 @@ export function createIdentityRouter(db: DatabaseSync) {
       .map((w) => w[0]?.toUpperCase() || '')
       .join('');
 
-    db.exec('BEGIN');
-    try {
-      db.prepare(`
-        INSERT INTO org_organizations (id, name, slug, industry, primary_color, logo_text, timezone, is_active, data_retention_days, created_at, updated_at)
-        VALUES (?, ?, ?, ?, '#1D4ED8', ?, ?, 1, 365, ?, ?)
-      `).run(orgId, d.organizationName, d.organizationSlug, d.industry, logoText || 'ORG', d.timezone, now, now);
+    await db.transaction(async (tx) => {
+      await tx.run(
+        `INSERT INTO org_organizations (id, name, slug, industry, primary_color, logo_text, timezone, is_active, data_retention_days, created_at, updated_at)
+         VALUES (?, ?, ?, ?, '#1D4ED8', ?, ?, 1, 365, ?, ?)`,
+        orgId,
+        d.organizationName,
+        d.organizationSlug,
+        d.industry,
+        logoText || 'ORG',
+        d.timezone,
+        now,
+        now,
+      );
 
-      db.prepare(`
-        INSERT INTO org_settings (organization_id, grading_scale_json, blind_panel_evaluation, recording_enabled, otp_expiry_minutes, updated_at)
-        VALUES (?, ?, 0, 0, ?, ?)
-      `).run(orgId, JSON.stringify(DEFAULT_GRADING_SCALE), cfg.otpExpiryMinutes, now);
+      await tx.run(
+        `INSERT INTO org_settings (organization_id, grading_scale_json, blind_panel_evaluation, recording_enabled, otp_expiry_minutes, updated_at)
+         VALUES (?, ?, 0, 0, ?, ?)`,
+        orgId,
+        JSON.stringify(DEFAULT_GRADING_SCALE),
+        cfg.otpExpiryMinutes,
+        now,
+      );
 
-      db.prepare(`
-        INSERT INTO identity_users (id, email, full_name, title, timezone, is_active, is_super_admin, last_login_at, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?, ?)
-      `).run(userId, d.adminEmail, d.adminFullName, d.adminTitle, d.timezone, now, now, now);
+      await tx.run(
+        `INSERT INTO identity_users (id, email, full_name, title, timezone, is_active, is_super_admin, last_login_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?, ?)`,
+        userId,
+        d.adminEmail,
+        d.adminFullName,
+        d.adminTitle,
+        d.timezone,
+        now,
+        now,
+        now,
+      );
 
-      db.prepare(`
-        INSERT INTO org_memberships (id, organization_id, user_id, role_code, is_active, created_at)
-        VALUES (?, ?, ?, 'SUPER_ADMIN', 1, ?)
-      `).run(`mem_${crypto.randomUUID().slice(0, 8)}`, orgId, userId, now);
-
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+      await tx.run(
+        `INSERT INTO org_memberships (id, organization_id, user_id, role_code, is_active, created_at)
+         VALUES (?, ?, ?, 'SUPER_ADMIN', 1, ?)`,
+        `mem_${crypto.randomUUID().slice(0, 8)}`,
+        orgId,
+        userId,
+        now,
+      );
+    });
 
     const rawSessionToken = generateOpaqueToken(32);
     const tokenHash = hashToken(rawSessionToken);
@@ -222,12 +240,20 @@ export function createIdentityRouter(db: DatabaseSync) {
     const sessionExpiresAt = new Date(Date.now() + maxAgeMs).toISOString();
     const sessionId = `ses_${crypto.randomUUID()}`;
 
-    db.prepare(`
-      INSERT INTO identity_sessions (id, user_id, active_organization_id, token_hash, user_agent, ip_address, expires_at, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(sessionId, userId, orgId, tokenHash, req.get('user-agent') || '', req.ip || '', sessionExpiresAt, now);
+    await db.run(
+      `INSERT INTO identity_sessions (id, user_id, active_organization_id, token_hash, user_agent, ip_address, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      sessionId,
+      userId,
+      orgId,
+      tokenHash,
+      req.get('user-agent') || '',
+      req.ip || '',
+      sessionExpiresAt,
+      now,
+    );
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: orgId,
       actorId: userId,
       actorEmail: d.adminEmail,
@@ -239,7 +265,7 @@ export function createIdentityRouter(db: DatabaseSync) {
     });
 
     setSessionCookie(res, rawSessionToken, maxAgeMs);
-    const authContext = buildAuthContext(db, rawSessionToken);
+    const authContext = await buildAuthContext(db, rawSessionToken);
     return sendOk(res, req, svc, { user: authContext, sessionToken: rawSessionToken, expiresAt: sessionExpiresAt }, undefined, 201);
   });
 
@@ -251,12 +277,13 @@ export function createIdentityRouter(db: DatabaseSync) {
 
     const { email } = parsed.data;
     const cfg = getRuntimeConfig();
-    const user = db.prepare('SELECT id, email, full_name, is_active FROM identity_users WHERE email = ?').get(email) as
-      | { id: string; email: string; full_name: string; is_active: number }
-      | undefined;
+    const user = await db.get<{ id: string; email: string; full_name: string; is_active: number }>(
+      'SELECT id, email, full_name, is_active FROM identity_users WHERE email = ?',
+      email,
+    );
 
     if (!user || !user.is_active) {
-      appendSecurityEvent(db, {
+      await appendSecurityEvent(db, {
         eventType: 'auth.otp_rejected_unknown_or_inactive',
         severity: 'warning',
         correlationId: req.correlationId || 'cor_unknown',
@@ -266,9 +293,10 @@ export function createIdentityRouter(db: DatabaseSync) {
     }
 
     // Cooldown check
-    const recent = db
-      .prepare('SELECT created_at FROM identity_otp_requests WHERE email = ? ORDER BY created_at DESC LIMIT 1')
-      .get(email) as { created_at: string } | undefined;
+    const recent = await db.get<{ created_at: string }>(
+      'SELECT created_at FROM identity_otp_requests WHERE email = ? ORDER BY created_at DESC LIMIT 1',
+      email,
+    );
 
     if (recent) {
       const elapsedSec = (Date.now() - new Date(recent.created_at).getTime()) / 1000;
@@ -283,14 +311,22 @@ export function createIdentityRouter(db: DatabaseSync) {
     const now = new Date();
     const expiresAt = new Date(now.getTime() + cfg.otpExpiryMinutes * 60 * 1000).toISOString();
 
-    db.prepare(`
-      INSERT INTO identity_otp_requests (id, email, otp_hash, otp_salt, expires_at, attempts, max_attempts, created_at)
-      VALUES (?, ?, ?, ?, ?, 0, ?, ?)
-    `).run(`otp_${crypto.randomUUID()}`, email, hash, salt, expiresAt, cfg.otpMaxAttempts, now.toISOString());
+    await db.run(
+      `INSERT INTO identity_otp_requests (id, email, otp_hash, otp_salt, expires_at, attempts, max_attempts, created_at)
+       VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+      `otp_${crypto.randomUUID()}`,
+      email,
+      hash,
+      salt,
+      expiresAt,
+      cfg.otpMaxAttempts,
+      now.toISOString(),
+    );
 
-    const membership = db
-      .prepare('SELECT organization_id FROM org_memberships WHERE user_id = ? LIMIT 1')
-      .get(user.id) as { organization_id: string } | undefined;
+    const membership = await db.get<{ organization_id: string }>(
+      'SELECT organization_id FROM org_memberships WHERE user_id = ? LIMIT 1',
+      user.id,
+    );
     const orgId = membership?.organization_id || 'org_apex';
 
     const delivery = await dispatchTransactionalEmail(db, {
@@ -303,7 +339,7 @@ export function createIdentityRouter(db: DatabaseSync) {
       correlationId: req.correlationId || 'cor_unknown',
     });
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: orgId,
       actorId: user.id,
       actorEmail: email,
@@ -313,7 +349,7 @@ export function createIdentityRouter(db: DatabaseSync) {
       correlationId: req.correlationId || 'cor_unknown',
     });
 
-    writeOutboxEvent(db, {
+    await writeOutboxEvent(db, {
       eventName: 'identity.otp_requested',
       organizationId: orgId,
       correlationId: req.correlationId || 'cor_unknown',
@@ -321,7 +357,6 @@ export function createIdentityRouter(db: DatabaseSync) {
       payload: { userId: user.id, deliveryStatus: delivery.status },
     });
 
-    // Only expose previewOtp when RESEND_API_KEY is NOT configured (preview/test environments)
     return sendOk(res, req, svc, {
       email,
       expiresAt,
@@ -331,7 +366,7 @@ export function createIdentityRouter(db: DatabaseSync) {
     });
   });
 
-  router.post('/verify-otp', (req: GatewayRequest, res) => {
+  router.post('/verify-otp', async (req: GatewayRequest, res) => {
     const parsed = VerifyOtpSchema.safeParse(req.body);
     if (!parsed.success) {
       return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'Invalid OTP verification payload', parsed.error.flatten());
@@ -340,35 +375,32 @@ export function createIdentityRouter(db: DatabaseSync) {
     const { email, otp, totpCode, organizationId } = parsed.data;
     const cfg = getRuntimeConfig();
 
-    const user = db.prepare('SELECT id, email, full_name, is_active, is_super_admin FROM identity_users WHERE email = ?').get(email) as
-      | { id: string; email: string; full_name: string; is_active: number; is_super_admin: number }
-      | undefined;
+    const user = await db.get<{ id: string; email: string; full_name: string; is_active: number; is_super_admin: number }>(
+      'SELECT id, email, full_name, is_active, is_super_admin FROM identity_users WHERE email = ?',
+      email,
+    );
     if (!user || !user.is_active) {
       return sendError(res, req, svc, 401, 'INVALID_ACCOUNT', 'Account inactive or not found');
     }
 
-    const otpRow = db
-      .prepare(
-        `SELECT id, otp_hash, otp_salt, expires_at, attempts, max_attempts, used_at
-         FROM identity_otp_requests WHERE email = ? ORDER BY created_at DESC LIMIT 1`,
-      )
-      .get(email) as
-      | {
-          id: string;
-          otp_hash: string;
-          otp_salt: string;
-          expires_at: string;
-          attempts: number;
-          max_attempts: number;
-          used_at: string | null;
-        }
-      | undefined;
+    const otpRow = await db.get<{
+      id: string;
+      otp_hash: string;
+      otp_salt: string;
+      expires_at: string;
+      attempts: number;
+      max_attempts: number;
+      used_at: string | null;
+    }>(
+      `SELECT id, otp_hash, otp_salt, expires_at, attempts, max_attempts, used_at
+       FROM identity_otp_requests WHERE email = ? ORDER BY created_at DESC LIMIT 1`,
+      email,
+    );
 
-    const recordLogin = (status: string, reason = '') => {
-      db.prepare(`
-        INSERT INTO identity_login_history (id, user_id, email, organization_id, status, ip_address, user_agent, failure_reason, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
+    const recordLogin = async (status: string, reason = '') => {
+      await db.run(
+        `INSERT INTO identity_login_history (id, user_id, email, organization_id, status, ip_address, user_agent, failure_reason, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         `lh_${crypto.randomUUID()}`,
         user.id,
         email,
@@ -382,18 +414,18 @@ export function createIdentityRouter(db: DatabaseSync) {
     };
 
     if (!otpRow || otpRow.used_at) {
-      recordLogin('failed', 'No active OTP');
+      await recordLogin('failed', 'No active OTP');
       return sendError(res, req, svc, 401, 'OTP_INVALID', 'No active verification code found. Request a new code.');
     }
 
     if (new Date(otpRow.expires_at).getTime() <= Date.now()) {
-      recordLogin('failed', 'OTP expired');
+      await recordLogin('failed', 'OTP expired');
       return sendError(res, req, svc, 401, 'OTP_EXPIRED', 'Verification code has expired. Request a new code.');
     }
 
     if (otpRow.attempts >= otpRow.max_attempts) {
-      recordLogin('failed', 'Max OTP attempts exceeded');
-      appendSecurityEvent(db, {
+      await recordLogin('failed', 'Max OTP attempts exceeded');
+      await appendSecurityEvent(db, {
         actorId: user.id,
         eventType: 'auth.otp_max_attempts_locked',
         severity: 'high',
@@ -404,34 +436,36 @@ export function createIdentityRouter(db: DatabaseSync) {
     }
 
     if (!verifyOtpHash(otp, otpRow.otp_salt, otpRow.otp_hash)) {
-      db.prepare('UPDATE identity_otp_requests SET attempts = attempts + 1 WHERE id = ?').run(otpRow.id);
-      recordLogin('failed', 'Invalid OTP code');
+      await db.run('UPDATE identity_otp_requests SET attempts = attempts + 1 WHERE id = ?', otpRow.id);
+      await recordLogin('failed', 'Invalid OTP code');
       return sendError(res, req, svc, 401, 'OTP_MISMATCH', 'Incorrect verification code.');
     }
 
     // Check optional TOTP MFA
-    const mfa = db
-      .prepare('SELECT totp_secret, is_enabled FROM identity_mfa_configurations WHERE user_id = ?')
-      .get(user.id) as { totp_secret: string; is_enabled: number } | undefined;
+    const mfa = await db.get<{ totp_secret: string; is_enabled: number }>(
+      'SELECT totp_secret, is_enabled FROM identity_mfa_configurations WHERE user_id = ?',
+      user.id,
+    );
 
     if (mfa?.is_enabled) {
       if (!totpCode) {
         return sendError(res, req, svc, 403, 'MFA_REQUIRED', 'TOTP authenticator 6-digit code is required.', { mfaRequired: true });
       }
       if (!verifyTotpCode(mfa.totp_secret, totpCode)) {
-        recordLogin('failed', 'Invalid TOTP MFA code');
+        await recordLogin('failed', 'Invalid TOTP MFA code');
         return sendError(res, req, svc, 401, 'MFA_INVALID', 'Invalid TOTP authenticator code.');
       }
     }
 
     // Mark OTP single-use
     const now = new Date().toISOString();
-    db.prepare('UPDATE identity_otp_requests SET used_at = ? WHERE id = ?').run(now, otpRow.id);
+    await db.run('UPDATE identity_otp_requests SET used_at = ? WHERE id = ?', now, otpRow.id);
 
     // Resolve organization membership
-    const memberships = db
-      .prepare('SELECT organization_id FROM org_memberships WHERE user_id = ? AND is_active = 1')
-      .all(user.id) as Array<{ organization_id: string }>;
+    const memberships = await db.all<{ organization_id: string }>(
+      'SELECT organization_id FROM org_memberships WHERE user_id = ? AND is_active = 1',
+      user.id,
+    );
     const activeOrgId =
       (organizationId && memberships.some((m) => m.organization_id === organizationId) ? organizationId : null) ||
       memberships[0]?.organization_id ||
@@ -443,15 +477,23 @@ export function createIdentityRouter(db: DatabaseSync) {
     const sessionExpiresAt = new Date(Date.now() + maxAgeMs).toISOString();
     const sessionId = `ses_${crypto.randomUUID()}`;
 
-    db.prepare(`
-      INSERT INTO identity_sessions (id, user_id, active_organization_id, token_hash, user_agent, ip_address, expires_at, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(sessionId, user.id, activeOrgId, tokenHash, req.get('user-agent') || '', req.ip || '', sessionExpiresAt, now);
+    await db.run(
+      `INSERT INTO identity_sessions (id, user_id, active_organization_id, token_hash, user_agent, ip_address, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      sessionId,
+      user.id,
+      activeOrgId,
+      tokenHash,
+      req.get('user-agent') || '',
+      req.ip || '',
+      sessionExpiresAt,
+      now,
+    );
 
-    db.prepare('UPDATE identity_users SET last_login_at = ?, updated_at = ? WHERE id = ?').run(now, now, user.id);
-    recordLogin('success');
+    await db.run('UPDATE identity_users SET last_login_at = ?, updated_at = ? WHERE id = ?', now, now, user.id);
+    await recordLogin('success');
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: activeOrgId,
       actorId: user.id,
       actorEmail: email,
@@ -461,7 +503,7 @@ export function createIdentityRouter(db: DatabaseSync) {
       correlationId: req.correlationId || 'cor_unknown',
     });
 
-    writeOutboxEvent(db, {
+    await writeOutboxEvent(db, {
       eventName: 'identity.user_authenticated',
       organizationId: activeOrgId,
       correlationId: req.correlationId || 'cor_unknown',
@@ -470,21 +512,22 @@ export function createIdentityRouter(db: DatabaseSync) {
     });
 
     setSessionCookie(res, rawSessionToken, maxAgeMs);
-    const authContext = buildAuthContext(db, rawSessionToken);
+    const authContext = await buildAuthContext(db, rawSessionToken);
     return sendOk(res, req, svc, { user: authContext, sessionToken: rawSessionToken, expiresAt: sessionExpiresAt });
   });
 
-  router.get('/me', (req: GatewayRequest, res) => {
+  router.get('/me', async (req: GatewayRequest, res) => {
     if (!req.authContext) {
       return sendError(res, req, svc, 401, 'UNAUTHORIZED', 'Not authenticated');
     }
-    const loginHistory = db
-      .prepare('SELECT id, status, ip_address, user_agent, failure_reason, created_at FROM identity_login_history WHERE user_id = ? ORDER BY created_at DESC LIMIT 15')
-      .all(req.authContext.userId);
+    const loginHistory = await db.all(
+      'SELECT id, status, ip_address, user_agent, failure_reason, created_at FROM identity_login_history WHERE user_id = ? ORDER BY created_at DESC LIMIT 15',
+      req.authContext.userId,
+    );
     return sendOk(res, req, svc, { user: req.authContext, loginHistory });
   });
 
-  router.patch('/profile', (req: GatewayRequest, res) => {
+  router.patch('/profile', async (req: GatewayRequest, res) => {
     const ctx = req.authContext;
     if (!ctx) return sendError(res, req, svc, 401, 'UNAUTHORIZED', 'Authentication required');
 
@@ -495,16 +538,21 @@ export function createIdentityRouter(db: DatabaseSync) {
 
     const d = parsed.data;
     const now = new Date().toISOString();
-    db.prepare(`
-      UPDATE identity_users SET
+    await db.run(
+      `UPDATE identity_users SET
         full_name = COALESCE(?, full_name),
         title = COALESCE(?, title),
         timezone = COALESCE(?, timezone),
         updated_at = ?
-      WHERE id = ?
-    `).run(d.fullName ?? null, d.title ?? null, d.timezone ?? null, now, ctx.userId);
+       WHERE id = ?`,
+      d.fullName ?? null,
+      d.title ?? null,
+      d.timezone ?? null,
+      now,
+      ctx.userId,
+    );
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -517,11 +565,11 @@ export function createIdentityRouter(db: DatabaseSync) {
     const token =
       req.cookies?.[SESSION_COOKIE_NAME] ||
       (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : '');
-    const updated = token ? buildAuthContext(db, token) : ctx;
+    const updated = token ? await buildAuthContext(db, token) : ctx;
     return sendOk(res, req, svc, { user: updated });
   });
 
-  router.post('/switch-organization', (req: GatewayRequest, res) => {
+  router.post('/switch-organization', async (req: GatewayRequest, res) => {
     const ctx = req.authContext;
     if (!ctx) return sendError(res, req, svc, 401, 'UNAUTHORIZED', 'Authentication required');
 
@@ -536,8 +584,8 @@ export function createIdentityRouter(db: DatabaseSync) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'You do not belong to the requested organization');
     }
 
-    db.prepare('UPDATE identity_sessions SET active_organization_id = ? WHERE id = ?').run(organizationId, ctx.sessionId);
-    appendAuditLog(db, {
+    await db.run('UPDATE identity_sessions SET active_organization_id = ? WHERE id = ?', organizationId, ctx.sessionId);
+    await appendAuditLog(db, {
       organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -550,21 +598,24 @@ export function createIdentityRouter(db: DatabaseSync) {
     const token =
       req.cookies?.[SESSION_COOKIE_NAME] ||
       (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : '');
-    const updated = token ? buildAuthContext(db, token) : null;
+    const updated = token ? await buildAuthContext(db, token) : null;
     return sendOk(res, req, svc, { user: updated });
   });
 
-  router.post('/mfa/enroll', (req: GatewayRequest, res) => {
+  router.post('/mfa/enroll', async (req: GatewayRequest, res) => {
     const ctx = req.authContext;
     if (!ctx) return sendError(res, req, svc, 401, 'UNAUTHORIZED', 'Authentication required');
 
     const secret = generateTotpSecret();
     const now = new Date().toISOString();
-    db.prepare(`
-      INSERT INTO identity_mfa_configurations (user_id, totp_secret, is_enabled, created_at)
-      VALUES (?, ?, 0, ?)
-      ON CONFLICT(user_id) DO UPDATE SET totp_secret = excluded.totp_secret, is_enabled = 0
-    `).run(ctx.userId, secret, now);
+    await db.run(
+      `INSERT INTO identity_mfa_configurations (user_id, totp_secret, is_enabled, created_at)
+       VALUES (?, ?, 0, ?)
+       ON CONFLICT(user_id) DO UPDATE SET totp_secret = excluded.totp_secret, is_enabled = 0`,
+      ctx.userId,
+      secret,
+      now,
+    );
 
     return sendOk(res, req, svc, {
       secret,
@@ -572,21 +623,22 @@ export function createIdentityRouter(db: DatabaseSync) {
     });
   });
 
-  router.post('/mfa/verify-enroll', (req: GatewayRequest, res) => {
+  router.post('/mfa/verify-enroll', async (req: GatewayRequest, res) => {
     const ctx = req.authContext;
     if (!ctx) return sendError(res, req, svc, 401, 'UNAUTHORIZED', 'Authentication required');
     const code = String((req.body as { code?: string })?.code || '');
-    const mfa = db
-      .prepare('SELECT totp_secret FROM identity_mfa_configurations WHERE user_id = ?')
-      .get(ctx.userId) as { totp_secret: string } | undefined;
+    const mfa = await db.get<{ totp_secret: string }>(
+      'SELECT totp_secret FROM identity_mfa_configurations WHERE user_id = ?',
+      ctx.userId,
+    );
 
     if (!mfa || !verifyTotpCode(mfa.totp_secret, code)) {
       return sendError(res, req, svc, 400, 'MFA_INVALID', 'Invalid 6-digit TOTP authenticator code');
     }
 
     const now = new Date().toISOString();
-    db.prepare('UPDATE identity_mfa_configurations SET is_enabled = 1, verified_at = ? WHERE user_id = ?').run(now, ctx.userId);
-    appendAuditLog(db, {
+    await db.run('UPDATE identity_mfa_configurations SET is_enabled = 1, verified_at = ? WHERE user_id = ?', now, ctx.userId);
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -598,26 +650,27 @@ export function createIdentityRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { mfaEnabled: true });
   });
 
-  router.post('/mfa/disable', (req: GatewayRequest, res) => {
+  router.post('/mfa/disable', async (req: GatewayRequest, res) => {
     const ctx = req.authContext;
     if (!ctx) return sendError(res, req, svc, 401, 'UNAUTHORIZED', 'Authentication required');
-    db.prepare('UPDATE identity_mfa_configurations SET is_enabled = 0 WHERE user_id = ?').run(ctx.userId);
+    await db.run('UPDATE identity_mfa_configurations SET is_enabled = 0 WHERE user_id = ?', ctx.userId);
     return sendOk(res, req, svc, { mfaEnabled: false });
   });
 
-  router.post('/logout', (req: GatewayRequest, res) => {
+  router.post('/logout', async (req: GatewayRequest, res) => {
     const ctx = req.authContext;
     const allSessions = Boolean((req.body as { allSessions?: boolean })?.allSessions);
     if (ctx) {
       if (allSessions) {
-        db.prepare('UPDATE identity_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(
+        await db.run(
+          'UPDATE identity_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL',
           new Date().toISOString(),
           ctx.userId,
         );
       } else {
-        db.prepare('UPDATE identity_sessions SET revoked_at = ? WHERE id = ?').run(new Date().toISOString(), ctx.sessionId);
+        await db.run('UPDATE identity_sessions SET revoked_at = ? WHERE id = ?', new Date().toISOString(), ctx.sessionId);
       }
-      appendAuditLog(db, {
+      await appendAuditLog(db, {
         organizationId: ctx.organizationId,
         actorId: ctx.userId,
         actorEmail: ctx.email,
@@ -631,14 +684,15 @@ export function createIdentityRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { loggedOut: true, allSessions });
   });
 
-  router.post('/logout-all', (req: GatewayRequest, res) => {
+  router.post('/logout-all', async (req: GatewayRequest, res) => {
     const ctx = req.authContext;
     if (!ctx) return sendError(res, req, svc, 401, 'UNAUTHORIZED', 'Authentication required');
-    db.prepare('UPDATE identity_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(
+    await db.run(
+      'UPDATE identity_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL',
       new Date().toISOString(),
       ctx.userId,
     );
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,

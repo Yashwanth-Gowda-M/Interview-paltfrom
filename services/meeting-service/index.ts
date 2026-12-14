@@ -1,14 +1,13 @@
 import crypto from 'node:crypto';
-import express from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { AppDatabase } from '../../database/runtime-db.ts';
 import { getRuntimeConfig } from '../../packages/configuration/index.ts';
-import { appendAuditLog, sendError, sendOk, type GatewayRequest } from '../../packages/api-client/service-kit.ts';
+import { appendAuditLog, createServiceRouter, sendError, sendOk, type GatewayRequest } from '../../packages/api-client/service-kit.ts';
 import { generateLiveKitJwt } from '../../packages/security/index.ts';
 import { RoleCode } from '../../packages/shared-types/index.ts';
 import type { RoomBroadcaster } from '../question-delivery-service/index.ts';
 
-export function createMeetingRouter(db: DatabaseSync, broadcastToRoom?: RoomBroadcaster) {
-  const router = express.Router();
+export function createMeetingRouter(db: AppDatabase, broadcastToRoom?: RoomBroadcaster) {
+  const router = createServiceRouter();
   const svc = 'meeting-service';
 
   router.get('/health', (_req, res) => {
@@ -22,17 +21,15 @@ export function createMeetingRouter(db: DatabaseSync, broadcastToRoom?: RoomBroa
     });
   });
 
-  function authorizeInterviewParticipant(interviewId: string, ctx: NonNullable<GatewayRequest['authContext']>) {
-    const interview = db
-      .prepare(
-        `SELECT i.*, c.email as candidate_email, c.full_name as candidate_name
-         FROM int_interviews i
-         JOIN cand_candidates c ON c.id = i.candidate_id
-         WHERE i.id = ? AND i.organization_id = ?`,
-      )
-      .get(interviewId, ctx.organizationId) as
-      | { id: string; status: string; candidate_email: string; candidate_name: string }
-      | undefined;
+  async function authorizeInterviewParticipant(interviewId: string, ctx: NonNullable<GatewayRequest['authContext']>) {
+    const interview = await db.get<{ id: string; status: string; candidate_email: string; candidate_name: string }>(
+      `SELECT i.*, c.email as candidate_email, c.full_name as candidate_name
+       FROM int_interviews i
+       JOIN cand_candidates c ON c.id = i.candidate_id
+       WHERE i.id = ? AND i.organization_id = ?`,
+      interviewId,
+      ctx.organizationId,
+    );
 
     if (!interview) return { error: { code: 404, key: 'NOT_FOUND', msg: 'Interview not found' } };
     const isCandidate = ctx.roleCode === RoleCode.CANDIDATE;
@@ -43,19 +40,18 @@ export function createMeetingRouter(db: DatabaseSync, broadcastToRoom?: RoomBroa
   }
 
   // Server-side meeting authorization & check-in
-  router.post('/:interviewId/token', (req: GatewayRequest, res) => {
+  router.post('/:interviewId/token', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
-    const authz = authorizeInterviewParticipant(req.params.interviewId, ctx);
+    const authz = await authorizeInterviewParticipant(req.params.interviewId, ctx);
     if ('error' in authz && authz.error) {
       return sendError(res, req, svc, authz.error.code, authz.error.key, authz.error.msg);
     }
     const { interview, isCandidate } = authz;
 
-    let room = db
-      .prepare('SELECT * FROM mtg_rooms WHERE interview_id = ?')
-      .get(interview.id) as
-      | { id: string; room_name: string; waiting_room_enabled: number; is_active: number }
-      | undefined;
+    let room = await db.get<{ id: string; room_name: string; waiting_room_enabled: number; is_active: number }>(
+      'SELECT * FROM mtg_rooms WHERE interview_id = ?',
+      interview.id,
+    );
 
     const now = new Date().toISOString();
     const endedStatuses = new Set(['Completed', 'Closed', 'Cancelled']);
@@ -64,16 +60,24 @@ export function createMeetingRouter(db: DatabaseSync, broadcastToRoom?: RoomBroa
     if (!room) {
       const roomId = `room_${crypto.randomUUID().slice(0, 8)}`;
       const roomName = `talentgrid-${interview.id}`;
-      db.prepare(`
-        INSERT INTO mtg_rooms (id, organization_id, interview_id, room_name, provider, waiting_room_enabled, is_active, created_at)
-        VALUES (?, ?, ?, ?, 'webrtc-ws', 1, ?, ?)
-      `).run(roomId, ctx.organizationId, interview.id, roomName, isEnded ? 0 : 1, now);
+      await db.run(
+        `INSERT INTO mtg_rooms (id, organization_id, interview_id, room_name, provider, waiting_room_enabled, is_active, created_at)
+         VALUES (?, ?, ?, ?, 'webrtc-ws', 1, ?, ?)`,
+        roomId,
+        ctx.organizationId,
+        interview.id,
+        roomName,
+        isEnded ? 0 : 1,
+        now,
+      );
       room = { id: roomId, room_name: roomName, waiting_room_enabled: 1, is_active: isEnded ? 0 : 1 };
     }
 
-    const existingParticipant = db
-      .prepare('SELECT admission_status FROM mtg_participants WHERE room_id = ? AND participant_identity = ?')
-      .get(room.id, ctx.userId) as { admission_status: string } | undefined;
+    const existingParticipant = await db.get<{ admission_status: string }>(
+      'SELECT admission_status FROM mtg_participants WHERE room_id = ? AND participant_identity = ?',
+      room.id,
+      ctx.userId,
+    );
 
     let admissionStatus = 'admitted';
     if (isCandidate && room.waiting_room_enabled) {
@@ -86,24 +90,36 @@ export function createMeetingRouter(db: DatabaseSync, broadcastToRoom?: RoomBroa
       }
     }
 
-    db.prepare(`
-      INSERT INTO mtg_participants (id, room_id, participant_identity, display_name, role, admission_status, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(room_id, participant_identity) DO UPDATE SET
-        display_name = excluded.display_name,
-        role = excluded.role,
-        admission_status = CASE
-          WHEN excluded.role != 'CANDIDATE' THEN 'admitted'
-          WHEN mtg_participants.admission_status IN ('admitted', 'rejected') THEN mtg_participants.admission_status
-          ELSE excluded.admission_status
-        END,
-        updated_at = excluded.updated_at
-    `).run(`mp_${crypto.randomUUID().slice(0, 8)}`, room.id, ctx.userId, ctx.fullName, ctx.roleCode, admissionStatus, now);
+    await db.run(
+      `INSERT INTO mtg_participants (id, room_id, participant_identity, display_name, role, admission_status, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(room_id, participant_identity) DO UPDATE SET
+         display_name = excluded.display_name,
+         role = excluded.role,
+         admission_status = CASE
+           WHEN excluded.role != 'CANDIDATE' THEN 'admitted'
+           WHEN mtg_participants.admission_status IN ('admitted', 'rejected') THEN mtg_participants.admission_status
+           ELSE excluded.admission_status
+         END,
+         updated_at = excluded.updated_at`,
+      `mp_${crypto.randomUUID().slice(0, 8)}`,
+      room.id,
+      ctx.userId,
+      ctx.fullName,
+      ctx.roleCode,
+      admissionStatus,
+      now,
+    );
 
-    db.prepare(`
-      INSERT INTO mtg_events (id, room_id, actor_identity, event_type, metadata_json, created_at)
-      VALUES (?, ?, ?, 'token_issued', ?, ?)
-    `).run(`me_${crypto.randomUUID().slice(0, 8)}`, room.id, ctx.userId, JSON.stringify({ role: ctx.roleCode }), now);
+    await db.run(
+      `INSERT INTO mtg_events (id, room_id, actor_identity, event_type, metadata_json, created_at)
+       VALUES (?, ?, ?, 'token_issued', ?, ?)`,
+      `me_${crypto.randomUUID().slice(0, 8)}`,
+      room.id,
+      ctx.userId,
+      JSON.stringify({ role: ctx.roleCode }),
+      now,
+    );
 
     const cfg = getRuntimeConfig();
     const livekitReady = Boolean(cfg.livekitApiKey && cfg.livekitApiSecret && cfg.livekitUrl);
@@ -119,14 +135,14 @@ export function createMeetingRouter(db: DatabaseSync, broadcastToRoom?: RoomBroa
         })
       : null;
 
-    const participants = db.prepare('SELECT * FROM mtg_participants WHERE room_id = ?').all(room.id);
+    const participants = await db.all('SELECT * FROM mtg_participants WHERE room_id = ?', room.id);
 
     broadcastToRoom?.(interview.id, {
       type: 'waiting_room:updated',
       payload: { participants },
     });
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -152,19 +168,18 @@ export function createMeetingRouter(db: DatabaseSync, broadcastToRoom?: RoomBroa
   });
 
   // Lightweight status & waiting-room polling endpoint (no audit log spam)
-  router.get('/:interviewId/status', (req: GatewayRequest, res) => {
+  router.get('/:interviewId/status', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
-    const authz = authorizeInterviewParticipant(req.params.interviewId, ctx);
+    const authz = await authorizeInterviewParticipant(req.params.interviewId, ctx);
     if ('error' in authz && authz.error) {
       return sendError(res, req, svc, authz.error.code, authz.error.key, authz.error.msg);
     }
     const { interview, isCandidate } = authz;
 
-    const room = db
-      .prepare('SELECT * FROM mtg_rooms WHERE interview_id = ?')
-      .get(interview.id) as
-      | { id: string; room_name: string; waiting_room_enabled: number; is_active: number }
-      | undefined;
+    const room = await db.get<{ id: string; room_name: string; waiting_room_enabled: number; is_active: number }>(
+      'SELECT * FROM mtg_rooms WHERE interview_id = ?',
+      interview.id,
+    );
 
     if (!room) {
       return sendOk(res, req, svc, {
@@ -175,11 +190,13 @@ export function createMeetingRouter(db: DatabaseSync, broadcastToRoom?: RoomBroa
       });
     }
 
-    const me = db
-      .prepare('SELECT admission_status FROM mtg_participants WHERE room_id = ? AND participant_identity = ?')
-      .get(room.id, ctx.userId) as { admission_status: string } | undefined;
+    const me = await db.get<{ admission_status: string }>(
+      'SELECT admission_status FROM mtg_participants WHERE room_id = ? AND participant_identity = ?',
+      room.id,
+      ctx.userId,
+    );
 
-    const participants = db.prepare('SELECT * FROM mtg_participants WHERE room_id = ?').all(room.id);
+    const participants = await db.all('SELECT * FROM mtg_participants WHERE room_id = ?', room.id);
     const endedStatuses = new Set(['Completed', 'Closed', 'Cancelled']);
     const isActive = room.is_active === 1 && !endedStatuses.has(interview.status);
 
@@ -193,7 +210,7 @@ export function createMeetingRouter(db: DatabaseSync, broadcastToRoom?: RoomBroa
     });
   });
 
-  router.post('/:interviewId/admit', (req: GatewayRequest, res) => {
+  router.post('/:interviewId/admit', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (ctx.roleCode === RoleCode.CANDIDATE) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Only interviewers or admins can admit waiting participants');
@@ -203,21 +220,23 @@ export function createMeetingRouter(db: DatabaseSync, broadcastToRoom?: RoomBroa
       return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'participantIdentity and valid action are required');
     }
 
-    const room = db.prepare('SELECT id FROM mtg_rooms WHERE interview_id = ? AND organization_id = ?').get(
+    const room = await db.get<{ id: string }>(
+      'SELECT id FROM mtg_rooms WHERE interview_id = ? AND organization_id = ?',
       req.params.interviewId,
       ctx.organizationId,
-    ) as { id: string } | undefined;
+    );
     if (!room) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Meeting room not found');
 
     const now = new Date().toISOString();
-    db.prepare('UPDATE mtg_participants SET admission_status = ?, updated_at = ? WHERE room_id = ? AND participant_identity = ?').run(
+    await db.run(
+      'UPDATE mtg_participants SET admission_status = ?, updated_at = ? WHERE room_id = ? AND participant_identity = ?',
       action,
       now,
       room.id,
       participantIdentity,
     );
 
-    const participants = db.prepare('SELECT * FROM mtg_participants WHERE room_id = ?').all(room.id);
+    const participants = await db.all('SELECT * FROM mtg_participants WHERE room_id = ?', room.id);
 
     broadcastToRoom?.(req.params.interviewId, {
       type: action === 'admitted' ? 'waiting_room:admitted' : 'waiting_room:rejected',
@@ -232,32 +251,45 @@ export function createMeetingRouter(db: DatabaseSync, broadcastToRoom?: RoomBroa
   });
 
   // Start interview session (Scheduled/Rescheduled -> In Progress)
-  router.post('/:interviewId/start', (req: GatewayRequest, res) => {
+  router.post('/:interviewId/start', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (ctx.roleCode === RoleCode.CANDIDATE) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Only panel members or admins can start the meeting');
     }
 
-    const interview = db
-      .prepare('SELECT id, status FROM int_interviews WHERE id = ? AND organization_id = ?')
-      .get(req.params.interviewId, ctx.organizationId) as { id: string; status: string } | undefined;
+    const interview = await db.get<{ id: string; status: string }>(
+      'SELECT id, status FROM int_interviews WHERE id = ? AND organization_id = ?',
+      req.params.interviewId,
+      ctx.organizationId,
+    );
     if (!interview) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Interview not found');
 
     const now = new Date().toISOString();
-    db.prepare('UPDATE mtg_rooms SET is_active = 1 WHERE interview_id = ? AND organization_id = ?').run(
+    await db.run(
+      'UPDATE mtg_rooms SET is_active = 1 WHERE interview_id = ? AND organization_id = ?',
       interview.id,
       ctx.organizationId,
     );
 
     if (['Scheduled', 'Waiting', 'Rescheduled', 'Paused'].includes(interview.status)) {
-      db.prepare(
+      await db.run(
         "UPDATE int_interviews SET status = 'In Progress', started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ? AND organization_id = ?",
-      ).run(now, now, interview.id, ctx.organizationId);
+        now,
+        now,
+        interview.id,
+        ctx.organizationId,
+      );
 
-      db.prepare(`
-        INSERT INTO int_status_history (id, organization_id, interview_id, from_status, to_status, changed_by, reason, created_at)
-        VALUES (?, ?, ?, ?, 'In Progress', ?, 'Live session started', ?)
-      `).run(`ish_${crypto.randomUUID().slice(0, 8)}`, ctx.organizationId, interview.id, interview.status, ctx.userId, now);
+      await db.run(
+        `INSERT INTO int_status_history (id, organization_id, interview_id, from_status, to_status, changed_by, reason, created_at)
+         VALUES (?, ?, ?, ?, 'In Progress', ?, 'Live session started', ?)`,
+        `ish_${crypto.randomUUID().slice(0, 8)}`,
+        ctx.organizationId,
+        interview.id,
+        interview.status,
+        ctx.userId,
+        now,
+      );
     }
 
     broadcastToRoom?.(interview.id, {
@@ -265,7 +297,7 @@ export function createMeetingRouter(db: DatabaseSync, broadcastToRoom?: RoomBroa
       payload: { interviewId: interview.id, startedBy: ctx.fullName, startedAt: now },
     });
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -279,56 +311,78 @@ export function createMeetingRouter(db: DatabaseSync, broadcastToRoom?: RoomBroa
   });
 
   // Leave call cleanly without closing the room for others
-  router.post('/:interviewId/leave', (req: GatewayRequest, res) => {
+  router.post('/:interviewId/leave', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
-    const room = db.prepare('SELECT id FROM mtg_rooms WHERE interview_id = ? AND organization_id = ?').get(
+    const room = await db.get<{ id: string }>(
+      'SELECT id FROM mtg_rooms WHERE interview_id = ? AND organization_id = ?',
       req.params.interviewId,
       ctx.organizationId,
-    ) as { id: string } | undefined;
+    );
 
     if (room) {
-      db.prepare(`
-        INSERT INTO mtg_events (id, room_id, actor_identity, event_type, metadata_json, created_at)
-        VALUES (?, ?, ?, 'participant_left', ?, ?)
-      `).run(`me_${crypto.randomUUID().slice(0, 8)}`, room.id, ctx.userId, JSON.stringify({ role: ctx.roleCode }), new Date().toISOString());
+      await db.run(
+        `INSERT INTO mtg_events (id, room_id, actor_identity, event_type, metadata_json, created_at)
+         VALUES (?, ?, ?, 'participant_left', ?, ?)`,
+        `me_${crypto.randomUUID().slice(0, 8)}`,
+        room.id,
+        ctx.userId,
+        JSON.stringify({ role: ctx.roleCode }),
+        new Date().toISOString(),
+      );
     }
     return sendOk(res, req, svc, { left: true });
   });
 
   // End live meeting for all participants & transition interview to Completed
-  router.post('/:interviewId/end', (req: GatewayRequest, res) => {
+  router.post('/:interviewId/end', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (ctx.roleCode === RoleCode.CANDIDATE) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Only interviewers or admins can end the meeting');
     }
 
-    const interview = db
-      .prepare('SELECT id, status FROM int_interviews WHERE id = ? AND organization_id = ?')
-      .get(req.params.interviewId, ctx.organizationId) as { id: string; status: string } | undefined;
+    const interview = await db.get<{ id: string; status: string }>(
+      'SELECT id, status FROM int_interviews WHERE id = ? AND organization_id = ?',
+      req.params.interviewId,
+      ctx.organizationId,
+    );
     if (!interview) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Interview not found');
 
     const now = new Date().toISOString();
     const reason = String((req.body as { reason?: string })?.reason || 'Meeting ended by interviewer');
 
-    db.prepare('UPDATE mtg_rooms SET is_active = 0 WHERE interview_id = ? AND organization_id = ?').run(
+    await db.run(
+      'UPDATE mtg_rooms SET is_active = 0 WHERE interview_id = ? AND organization_id = ?',
       interview.id,
       ctx.organizationId,
     );
 
     const nextStatus = ['Decision Pending', 'Closed'].includes(interview.status) ? interview.status : 'Completed';
-    db.prepare(`
-      UPDATE int_interviews SET
+    await db.run(
+      `UPDATE int_interviews SET
         status = ?,
         ended_at = COALESCE(ended_at, ?),
         updated_at = ?
-      WHERE id = ? AND organization_id = ?
-    `).run(nextStatus, now, now, interview.id, ctx.organizationId);
+       WHERE id = ? AND organization_id = ?`,
+      nextStatus,
+      now,
+      now,
+      interview.id,
+      ctx.organizationId,
+    );
 
     if (interview.status !== nextStatus) {
-      db.prepare(`
-        INSERT INTO int_status_history (id, organization_id, interview_id, from_status, to_status, changed_by, reason, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(`ish_${crypto.randomUUID().slice(0, 8)}`, ctx.organizationId, interview.id, interview.status, nextStatus, ctx.userId, reason, now);
+      await db.run(
+        `INSERT INTO int_status_history (id, organization_id, interview_id, from_status, to_status, changed_by, reason, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `ish_${crypto.randomUUID().slice(0, 8)}`,
+        ctx.organizationId,
+        interview.id,
+        interview.status,
+        nextStatus,
+        ctx.userId,
+        reason,
+        now,
+      );
     }
 
     broadcastToRoom?.(interview.id, {
@@ -336,7 +390,7 @@ export function createMeetingRouter(db: DatabaseSync, broadcastToRoom?: RoomBroa
       payload: { interviewId: interview.id, endedBy: ctx.fullName, endedAt: now, status: nextStatus },
     });
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,

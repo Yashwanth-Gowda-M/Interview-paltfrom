@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
-import express from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { AppDatabase } from '../../database/runtime-db.ts';
 import { CreateCandidateSchema, UpdateCandidateSchema } from '../../packages/validation/index.ts';
 import {
   appendAuditLog,
+  createServiceRouter,
   sendError,
   sendOk,
   writeOutboxEvent,
@@ -11,15 +11,15 @@ import {
 } from '../../packages/api-client/service-kit.ts';
 import { hasPermission } from '../../packages/security/index.ts';
 
-export function createCandidateRouter(db: DatabaseSync) {
-  const router = express.Router();
+export function createCandidateRouter(db: AppDatabase) {
+  const router = createServiceRouter();
   const svc = 'candidate-service';
 
   router.get('/health', (_req, res) => {
     res.json({ service: svc, status: 'healthy', schema: 'candidate' });
   });
 
-  router.get('/', (req: GatewayRequest, res) => {
+  router.get('/', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'candidate:read')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing candidate:read permission');
@@ -48,16 +48,18 @@ export function createCandidateRouter(db: DatabaseSync) {
     }
 
     const where = conds.join(' AND ');
-    const countRow = db.prepare(`SELECT COUNT(*) as total FROM cand_candidates c WHERE ${where}`).get(...params) as { total: number };
-    const rows = db
-      .prepare(
-        `SELECT c.*, j.title as job_title
-         FROM cand_candidates c
-         LEFT JOIN job_profiles j ON j.id = c.applied_job_id
-         WHERE ${where}
-         ORDER BY c.created_at DESC LIMIT ? OFFSET ?`,
-      )
-      .all(...params, pageSize, (page - 1) * pageSize) as Array<Record<string, unknown>>;
+    const countRow = await db.get<{ total: number }>(`SELECT COUNT(*) as total FROM cand_candidates c WHERE ${where}`, ...params);
+    const total = Number(countRow?.total ?? 0);
+    const rows = await db.all<Record<string, unknown>>(
+      `SELECT c.*, j.title as job_title
+       FROM cand_candidates c
+       LEFT JOIN job_profiles j ON j.id = c.applied_job_id
+       WHERE ${where}
+       ORDER BY c.created_at DESC LIMIT ? OFFSET ?`,
+      ...params,
+      pageSize,
+      (page - 1) * pageSize,
+    );
 
     const canViewPii = hasPermission(ctx.permissions, 'candidate:pii');
     const sanitized = rows.map((r) => ({
@@ -69,12 +71,12 @@ export function createCandidateRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { candidates: sanitized }, {
       page,
       pageSize,
-      total: countRow.total,
-      totalPages: Math.max(1, Math.ceil(countRow.total / pageSize)),
+      total,
+      totalPages: Math.max(1, Math.ceil(total / pageSize)),
     });
   });
 
-  router.post('/', (req: GatewayRequest, res) => {
+  router.post('/', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'candidate:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing candidate:write permission');
@@ -86,9 +88,11 @@ export function createCandidateRouter(db: DatabaseSync) {
     }
 
     const d = parsed.data;
-    const dup = db
-      .prepare('SELECT id FROM cand_candidates WHERE organization_id = ? AND email = ? AND deleted_at IS NULL')
-      .get(ctx.organizationId, d.email);
+    const dup = await db.get(
+      'SELECT id FROM cand_candidates WHERE organization_id = ? AND email = ? AND deleted_at IS NULL',
+      ctx.organizationId,
+      d.email,
+    );
     if (dup) {
       return sendError(res, req, svc, 409, 'DUPLICATE_CANDIDATE', 'A candidate with this email already exists in your organization.');
     }
@@ -97,14 +101,13 @@ export function createCandidateRouter(db: DatabaseSync) {
     const code = `CAN-${new Date().getFullYear()}-${crypto.randomInt(100, 999)}`;
     const now = new Date().toISOString();
 
-    db.prepare(`
-      INSERT INTO cand_candidates (
+    await db.run(
+      `INSERT INTO cand_candidates (
         id, organization_id, candidate_code, full_name, email, phone, current_designation,
         total_experience_years, relevant_experience_years, applied_job_id, skills_json,
         resume_summary, recruiter_remarks, interview_status, final_hiring_status,
         retention_days, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Applied', 'Decision Pending', ?, ?, ?)
-    `).run(
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Applied', 'Decision Pending', ?, ?, ?)`,
       id,
       ctx.organizationId,
       code,
@@ -124,27 +127,41 @@ export function createCandidateRouter(db: DatabaseSync) {
     );
 
     if (d.appliedJobId) {
-      db.prepare(`
-        INSERT INTO cand_applications (id, organization_id, candidate_id, job_id, current_round, status, created_at)
-        VALUES (?, ?, ?, ?, 1, 'Active', ?)
-      `).run(`app_${crypto.randomUUID().slice(0, 8)}`, ctx.organizationId, id, d.appliedJobId, now);
+      await db.run(
+        `INSERT INTO cand_applications (id, organization_id, candidate_id, job_id, current_round, status, created_at)
+         VALUES (?, ?, ?, ?, 1, 'Active', ?)`,
+        `app_${crypto.randomUUID().slice(0, 8)}`,
+        ctx.organizationId,
+        id,
+        d.appliedJobId,
+        now,
+      );
     }
 
     // Ensure candidate user record exists so they can sign in with OTP for live interviews
-    let candUser = db.prepare('SELECT id FROM identity_users WHERE email = ?').get(d.email) as { id: string } | undefined;
+    const candUser = await db.get<{ id: string }>('SELECT id FROM identity_users WHERE email = ?', d.email);
     if (!candUser) {
       const uid = `usr_${crypto.randomUUID().slice(0, 8)}`;
-      db.prepare(`
-        INSERT INTO identity_users (id, email, full_name, title, timezone, is_active, is_super_admin, created_at, updated_at)
-        VALUES (?, ?, ?, 'Candidate', 'UTC', 1, 0, ?, ?)
-      `).run(uid, d.email, d.fullName, now, now);
-      db.prepare(`
-        INSERT OR IGNORE INTO org_memberships (id, organization_id, user_id, role_code, is_active, created_at)
-        VALUES (?, ?, ?, 'CANDIDATE', 1, ?)
-      `).run(`mem_${crypto.randomUUID().slice(0, 8)}`, ctx.organizationId, uid, now);
+      await db.run(
+        `INSERT INTO identity_users (id, email, full_name, title, timezone, is_active, is_super_admin, created_at, updated_at)
+         VALUES (?, ?, ?, 'Candidate', 'UTC', 1, 0, ?, ?)`,
+        uid,
+        d.email,
+        d.fullName,
+        now,
+        now,
+      );
+      await db.run(
+        `INSERT OR IGNORE INTO org_memberships (id, organization_id, user_id, role_code, is_active, created_at)
+         VALUES (?, ?, ?, 'CANDIDATE', 1, ?)`,
+        `mem_${crypto.randomUUID().slice(0, 8)}`,
+        ctx.organizationId,
+        uid,
+        now,
+      );
     }
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -155,7 +172,7 @@ export function createCandidateRouter(db: DatabaseSync) {
       metadata: { candidateCode: code },
     });
 
-    writeOutboxEvent(db, {
+    await writeOutboxEvent(db, {
       eventName: 'candidate.created',
       organizationId: ctx.organizationId,
       correlationId: req.correlationId || 'cor_unknown',
@@ -163,18 +180,20 @@ export function createCandidateRouter(db: DatabaseSync) {
       payload: { candidateId: id, candidateCode: code },
     });
 
-    const created = db.prepare('SELECT * FROM cand_candidates WHERE id = ?').get(id);
+    const created = await db.get('SELECT * FROM cand_candidates WHERE id = ?', id);
     return sendOk(res, req, svc, { candidate: created }, undefined, 201);
   });
 
-  router.patch('/:id', (req: GatewayRequest, res) => {
+  router.patch('/:id', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'candidate:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing candidate:write permission');
     }
-    const existing = db
-      .prepare('SELECT * FROM cand_candidates WHERE id = ? AND organization_id = ? AND deleted_at IS NULL')
-      .get(req.params.id, ctx.organizationId);
+    const existing = await db.get(
+      'SELECT * FROM cand_candidates WHERE id = ? AND organization_id = ? AND deleted_at IS NULL',
+      req.params.id,
+      ctx.organizationId,
+    );
     if (!existing) {
       return sendError(res, req, svc, 404, 'NOT_FOUND', 'Candidate not found');
     }
@@ -186,23 +205,22 @@ export function createCandidateRouter(db: DatabaseSync) {
 
     const d = parsed.data;
     const now = new Date().toISOString();
-    db.prepare(`
-      UPDATE cand_candidates SET
+    await db.run(
+      `UPDATE cand_candidates SET
         full_name = COALESCE(?, full_name),
         email = COALESCE(?, email),
         phone = COALESCE(?, phone),
         current_designation = COALESCE(?, current_designation),
         total_experience_years = COALESCE(?, total_experience_years),
         relevant_experience_years = COALESCE(?, relevant_experience_years),
-        applied_job_id = CASE WHEN ? THEN ? ELSE applied_job_id END,
+        applied_job_id = CASE WHEN ? = 1 THEN ? ELSE applied_job_id END,
         skills_json = COALESCE(?, skills_json),
         resume_summary = COALESCE(?, resume_summary),
         recruiter_remarks = COALESCE(?, recruiter_remarks),
         final_hiring_status = COALESCE(?, final_hiring_status),
         retention_days = COALESCE(?, retention_days),
         updated_at = ?
-      WHERE id = ? AND organization_id = ?
-    `).run(
+       WHERE id = ? AND organization_id = ?`,
       d.fullName ?? null,
       d.email ?? null,
       d.phone ?? null,
@@ -221,7 +239,7 @@ export function createCandidateRouter(db: DatabaseSync) {
       ctx.organizationId,
     );
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -231,29 +249,32 @@ export function createCandidateRouter(db: DatabaseSync) {
       correlationId: req.correlationId || 'cor_unknown',
     });
 
-    return sendOk(res, req, svc, { candidate: db.prepare('SELECT * FROM cand_candidates WHERE id = ?').get(req.params.id) });
+    return sendOk(res, req, svc, { candidate: await db.get('SELECT * FROM cand_candidates WHERE id = ?', req.params.id) });
   });
 
-  router.delete('/:id', (req: GatewayRequest, res) => {
+  router.delete('/:id', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'candidate:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing candidate:write permission');
     }
-    const existing = db
-      .prepare('SELECT id FROM cand_candidates WHERE id = ? AND organization_id = ? AND deleted_at IS NULL')
-      .get(req.params.id, ctx.organizationId);
+    const existing = await db.get(
+      'SELECT id FROM cand_candidates WHERE id = ? AND organization_id = ? AND deleted_at IS NULL',
+      req.params.id,
+      ctx.organizationId,
+    );
     if (!existing) {
       return sendError(res, req, svc, 404, 'NOT_FOUND', 'Candidate not found');
     }
     const now = new Date().toISOString();
-    db.prepare('UPDATE cand_candidates SET deleted_at = ?, updated_at = ? WHERE id = ? AND organization_id = ?').run(
+    await db.run(
+      'UPDATE cand_candidates SET deleted_at = ?, updated_at = ? WHERE id = ? AND organization_id = ?',
       now,
       now,
       req.params.id,
       ctx.organizationId,
     );
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -266,16 +287,17 @@ export function createCandidateRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { deleted: true, id: req.params.id });
   });
 
-  router.get('/export/json', (req: GatewayRequest, res) => {
+  router.get('/export/json', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'candidate:read') || !hasPermission(ctx.permissions, 'candidate:pii')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing candidate export permissions');
     }
-    const rows = db
-      .prepare('SELECT * FROM cand_candidates WHERE organization_id = ? AND deleted_at IS NULL ORDER BY created_at DESC')
-      .all(ctx.organizationId);
+    const rows = await db.all(
+      'SELECT * FROM cand_candidates WHERE organization_id = ? AND deleted_at IS NULL ORDER BY created_at DESC',
+      ctx.organizationId,
+    );
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,

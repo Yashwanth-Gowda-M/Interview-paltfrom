@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
-import express from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { AppDatabase } from '../../database/runtime-db.ts';
 import { getRuntimeConfig } from '../../packages/configuration/index.ts';
 import {
   CreateInterviewSchema,
@@ -10,6 +9,7 @@ import {
 } from '../../packages/validation/index.ts';
 import {
   appendAuditLog,
+  createServiceRouter,
   sendError,
   sendOk,
   writeOutboxEvent,
@@ -19,15 +19,15 @@ import { generateOpaqueToken, hashToken, hasPermission } from '../../packages/se
 import { InterviewStatus, RoleCode } from '../../packages/shared-types/index.ts';
 import { dispatchTransactionalEmail } from '../notification-service/index.ts';
 
-export function createInterviewRouter(db: DatabaseSync) {
-  const router = express.Router();
+export function createInterviewRouter(db: AppDatabase) {
+  const router = createServiceRouter();
   const svc = 'interview-service';
 
   router.get('/health', (_req, res) => {
     res.json({ service: svc, status: 'healthy', schema: 'interview' });
   });
 
-  router.get('/', (req: GatewayRequest, res) => {
+  router.get('/', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     const status = typeof req.query.status === 'string' ? req.query.status : '';
     const conds = ['i.organization_id = ?'];
@@ -38,57 +38,66 @@ export function createInterviewRouter(db: DatabaseSync) {
       params.push(status);
     }
 
-    // Candidates only see their own interviews
     if (ctx.roleCode === RoleCode.CANDIDATE) {
       conds.push('c.email = ?');
       params.push(ctx.email);
     }
 
     const where = conds.join(' AND ');
-    const interviews = db
-      .prepare(
-        `SELECT i.*, c.full_name as candidate_name, c.email as candidate_email,
-                j.title as job_title, j.job_code, sc.name as criteria_name,
-                er.eligibility_status, er.weighted_percentage, er.grade as final_grade,
-                hd.decision as hiring_decision
-         FROM int_interviews i
-         JOIN cand_candidates c ON c.id = i.candidate_id
-         JOIN job_profiles j ON j.id = i.job_id
-         LEFT JOIN eval_selection_criteria sc ON sc.id = i.selection_criteria_id
-         LEFT JOIN eval_interview_results er ON er.interview_id = i.id
-         LEFT JOIN eval_hiring_decisions hd ON hd.interview_id = i.id
-         WHERE ${where}
-         ORDER BY i.scheduled_at_utc DESC`,
-      )
-      .all(...params) as Array<Record<string, unknown>>;
+    const interviews = await db.all<Record<string, unknown>>(
+      `SELECT i.*, c.full_name as candidate_name, c.email as candidate_email,
+              j.title as job_title, j.job_code, sc.name as criteria_name,
+              er.eligibility_status, er.weighted_percentage, er.grade as final_grade,
+              hd.decision as hiring_decision
+       FROM int_interviews i
+       JOIN cand_candidates c ON c.id = i.candidate_id
+       JOIN job_profiles j ON j.id = i.job_id
+       LEFT JOIN eval_selection_criteria sc ON sc.id = i.selection_criteria_id
+       LEFT JOIN eval_interview_results er ON er.interview_id = i.id
+       LEFT JOIN eval_hiring_decisions hd ON hd.interview_id = i.id
+       WHERE ${where}
+       ORDER BY i.scheduled_at_utc DESC`,
+      ...params,
+    );
 
-    const panelStmt = db.prepare(`
-      SELECT p.user_id, p.is_lead, p.weightage, u.full_name, u.email, u.title
-      FROM int_panels p JOIN identity_users u ON u.id = p.user_id
-      WHERE p.interview_id = ?
-    `);
+    const enriched = await Promise.all(
+      interviews.map(async (row) => {
+        const panel = await db.all(
+          `SELECT p.user_id, p.is_lead, p.weightage, u.full_name, u.email, u.title
+           FROM int_panels p JOIN identity_users u ON u.id = p.user_id
+           WHERE p.interview_id = ?`,
+          String(row.id),
+        );
+        return {
+          ...row,
+          candidate_email:
+            ctx.roleCode === RoleCode.CANDIDATE || hasPermission(ctx.permissions, 'candidate:pii')
+              ? row.candidate_email
+              : '[RESTRICTED]',
+          panel,
+        };
+      }),
+    );
 
-    const enriched = interviews.map((row) => ({
-      ...row,
-      candidate_email: ctx.roleCode === RoleCode.CANDIDATE || hasPermission(ctx.permissions, 'candidate:pii')
-        ? row.candidate_email
-        : '[RESTRICTED]',
-      panel: panelStmt.all(String(row.id)),
-    }));
-
-    const templates = db.prepare('SELECT * FROM int_templates WHERE organization_id = ? ORDER BY created_at DESC').all(ctx.organizationId);
+    const templates = await db.all(
+      'SELECT * FROM int_templates WHERE organization_id = ? ORDER BY created_at DESC',
+      ctx.organizationId,
+    );
 
     return sendOk(res, req, svc, { interviews: enriched, templates });
   });
 
   // Interview Templates CRUD (must be registered before GET /:id)
-  router.get('/templates', (req: GatewayRequest, res) => {
+  router.get('/templates', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
-    const templates = db.prepare('SELECT * FROM int_templates WHERE organization_id = ? ORDER BY created_at DESC').all(ctx.organizationId);
+    const templates = await db.all(
+      'SELECT * FROM int_templates WHERE organization_id = ? ORDER BY created_at DESC',
+      ctx.organizationId,
+    );
     return sendOk(res, req, svc, { templates });
   });
 
-  router.post('/templates', (req: GatewayRequest, res) => {
+  router.post('/templates', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'interview:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing interview:write permission');
@@ -100,12 +109,19 @@ export function createInterviewRouter(db: DatabaseSync) {
     const d = parsed.data;
     const id = `tpl_${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
-    db.prepare(`
-      INSERT INTO int_templates (id, organization_id, name, job_role, rounds_json, default_duration_minutes, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(id, ctx.organizationId, d.name, d.jobRole, JSON.stringify(d.rounds), d.defaultDurationMinutes, now);
+    await db.run(
+      `INSERT INTO int_templates (id, organization_id, name, job_role, rounds_json, default_duration_minutes, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      ctx.organizationId,
+      d.name,
+      d.jobRole,
+      JSON.stringify(d.rounds),
+      d.defaultDurationMinutes,
+      now,
+    );
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -116,17 +132,19 @@ export function createInterviewRouter(db: DatabaseSync) {
       metadata: { name: d.name, jobRole: d.jobRole },
     });
 
-    return sendOk(res, req, svc, { template: db.prepare('SELECT * FROM int_templates WHERE id = ?').get(id) }, undefined, 201);
+    return sendOk(res, req, svc, { template: await db.get('SELECT * FROM int_templates WHERE id = ?', id) }, undefined, 201);
   });
 
-  router.patch('/templates/:id', (req: GatewayRequest, res) => {
+  router.patch('/templates/:id', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'interview:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing interview:write permission');
     }
-    const existing = db
-      .prepare('SELECT id FROM int_templates WHERE id = ? AND organization_id = ?')
-      .get(req.params.id, ctx.organizationId);
+    const existing = await db.get(
+      'SELECT id FROM int_templates WHERE id = ? AND organization_id = ?',
+      req.params.id,
+      ctx.organizationId,
+    );
     if (!existing) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Interview template not found');
 
     const parsed = InterviewTemplateSchema.partial().safeParse(req.body);
@@ -134,14 +152,13 @@ export function createInterviewRouter(db: DatabaseSync) {
       return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'Invalid interview template update', parsed.error.flatten());
     }
     const d = parsed.data;
-    db.prepare(`
-      UPDATE int_templates SET
+    await db.run(
+      `UPDATE int_templates SET
         name = COALESCE(?, name),
         job_role = COALESCE(?, job_role),
         rounds_json = COALESCE(?, rounds_json),
         default_duration_minutes = COALESCE(?, default_duration_minutes)
-      WHERE id = ? AND organization_id = ?
-    `).run(
+       WHERE id = ? AND organization_id = ?`,
       d.name ?? null,
       d.jobRole ?? null,
       d.rounds !== undefined ? JSON.stringify(d.rounds) : null,
@@ -150,7 +167,7 @@ export function createInterviewRouter(db: DatabaseSync) {
       ctx.organizationId,
     );
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -160,21 +177,23 @@ export function createInterviewRouter(db: DatabaseSync) {
       correlationId: req.correlationId || 'cor_unknown',
     });
 
-    return sendOk(res, req, svc, { template: db.prepare('SELECT * FROM int_templates WHERE id = ?').get(req.params.id) });
+    return sendOk(res, req, svc, { template: await db.get('SELECT * FROM int_templates WHERE id = ?', req.params.id) });
   });
 
-  router.delete('/templates/:id', (req: GatewayRequest, res) => {
+  router.delete('/templates/:id', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'interview:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing interview:write permission');
     }
-    const existing = db
-      .prepare('SELECT id, name FROM int_templates WHERE id = ? AND organization_id = ?')
-      .get(req.params.id, ctx.organizationId) as { id: string; name: string } | undefined;
+    const existing = await db.get<{ id: string; name: string }>(
+      'SELECT id, name FROM int_templates WHERE id = ? AND organization_id = ?',
+      req.params.id,
+      ctx.organizationId,
+    );
     if (!existing) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Interview template not found');
 
-    db.prepare('DELETE FROM int_templates WHERE id = ? AND organization_id = ?').run(req.params.id, ctx.organizationId);
-    appendAuditLog(db, {
+    await db.run('DELETE FROM int_templates WHERE id = ? AND organization_id = ?', req.params.id, ctx.organizationId);
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -187,19 +206,19 @@ export function createInterviewRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { deleted: true, id: req.params.id });
   });
 
-  router.get('/:id', (req: GatewayRequest, res) => {
+  router.get('/:id', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
-    const interview = db
-      .prepare(
-        `SELECT i.*, c.full_name as candidate_name, c.email as candidate_email, c.skills_json as candidate_skills,
-                c.current_designation, c.total_experience_years, c.resume_summary,
-                j.title as job_title, j.job_code, j.mandatory_skills_json
-         FROM int_interviews i
-         JOIN cand_candidates c ON c.id = i.candidate_id
-         JOIN job_profiles j ON j.id = i.job_id
-         WHERE i.id = ? AND i.organization_id = ?`,
-      )
-      .get(req.params.id, ctx.organizationId) as Record<string, unknown> | undefined;
+    const interview = await db.get<Record<string, unknown>>(
+      `SELECT i.*, c.full_name as candidate_name, c.email as candidate_email, c.skills_json as candidate_skills,
+              c.current_designation, c.total_experience_years, c.resume_summary,
+              j.title as job_title, j.job_code, j.mandatory_skills_json
+       FROM int_interviews i
+       JOIN cand_candidates c ON c.id = i.candidate_id
+       JOIN job_profiles j ON j.id = i.job_id
+       WHERE i.id = ? AND i.organization_id = ?`,
+      req.params.id,
+      ctx.organizationId,
+    );
 
     if (!interview) {
       return sendError(res, req, svc, 404, 'NOT_FOUND', 'Interview not found');
@@ -209,17 +228,17 @@ export function createInterviewRouter(db: DatabaseSync) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Candidates may only view their own scheduled interviews');
     }
 
-    const panel = db
-      .prepare(
-        `SELECT p.user_id, p.is_lead, p.weightage, u.full_name, u.email, u.title
-         FROM int_panels p JOIN identity_users u ON u.id = p.user_id
-         WHERE p.interview_id = ?`,
-      )
-      .all(req.params.id);
+    const panel = await db.all(
+      `SELECT p.user_id, p.is_lead, p.weightage, u.full_name, u.email, u.title
+       FROM int_panels p JOIN identity_users u ON u.id = p.user_id
+       WHERE p.interview_id = ?`,
+      req.params.id,
+    );
 
-    const history = db
-      .prepare('SELECT * FROM int_status_history WHERE interview_id = ? ORDER BY created_at DESC')
-      .all(req.params.id);
+    const history = await db.all(
+      'SELECT * FROM int_status_history WHERE interview_id = ? ORDER BY created_at DESC',
+      req.params.id,
+    );
 
     const isCandidate = ctx.roleCode === RoleCode.CANDIDATE;
     return sendOk(res, req, svc, {
@@ -261,23 +280,22 @@ export function createInterviewRouter(db: DatabaseSync) {
     const endIso = new Date(startMs + d.durationMinutes * 60 * 1000).toISOString();
     const startIso = new Date(startMs).toISOString();
 
-    // Prevent conflicting interviewer schedules
     for (const interviewerId of d.interviewerIds) {
-      const conflict = db
-        .prepare(
-          `SELECT i.interview_code, i.title, i.scheduled_at_utc
-           FROM int_interviews i
-           JOIN int_panels p ON p.interview_id = i.id
-           WHERE i.organization_id = ?
-             AND p.user_id = ?
-             AND i.status IN ('Scheduled', 'Waiting', 'In Progress', 'Paused', 'Rescheduled')
-             AND i.scheduled_at_utc < ?
-             AND i.ends_at_utc > ?
-           LIMIT 1`,
-        )
-        .get(ctx.organizationId, interviewerId, endIso, startIso) as
-        | { interview_code: string; title: string }
-        | undefined;
+      const conflict = await db.get<{ interview_code: string; title: string }>(
+        `SELECT i.interview_code, i.title, i.scheduled_at_utc
+         FROM int_interviews i
+         JOIN int_panels p ON p.interview_id = i.id
+         WHERE i.organization_id = ?
+           AND p.user_id = ?
+           AND i.status IN ('Scheduled', 'Waiting', 'In Progress', 'Paused', 'Rescheduled')
+           AND i.scheduled_at_utc < ?
+           AND i.ends_at_utc > ?
+         LIMIT 1`,
+        ctx.organizationId,
+        interviewerId,
+        endIso,
+        startIso,
+      );
 
       if (conflict) {
         return sendError(
@@ -291,16 +309,20 @@ export function createInterviewRouter(db: DatabaseSync) {
       }
     }
 
-    const candidate = db
-      .prepare('SELECT id, full_name, email FROM cand_candidates WHERE id = ? AND organization_id = ?')
-      .get(d.candidateId, ctx.organizationId) as { id: string; full_name: string; email: string } | undefined;
+    const candidate = await db.get<{ id: string; full_name: string; email: string }>(
+      'SELECT id, full_name, email FROM cand_candidates WHERE id = ? AND organization_id = ?',
+      d.candidateId,
+      ctx.organizationId,
+    );
     if (!candidate) {
       return sendError(res, req, svc, 404, 'CANDIDATE_NOT_FOUND', 'Candidate not found in organization');
     }
 
-    const job = db
-      .prepare('SELECT id, title, selection_criteria_id FROM job_profiles WHERE id = ? AND organization_id = ?')
-      .get(d.jobId, ctx.organizationId) as { id: string; title: string; selection_criteria_id: string | null } | undefined;
+    const job = await db.get<{ id: string; title: string; selection_criteria_id: string | null }>(
+      'SELECT id, title, selection_criteria_id FROM job_profiles WHERE id = ? AND organization_id = ?',
+      d.jobId,
+      ctx.organizationId,
+    );
     if (!job) {
       return sendError(res, req, svc, 404, 'JOB_NOT_FOUND', 'Job profile not found in organization');
     }
@@ -312,14 +334,13 @@ export function createInterviewRouter(db: DatabaseSync) {
     const inviteExpiresAt = new Date(startMs + 48 * 3600 * 1000).toISOString();
     const now = new Date().toISOString();
 
-    db.prepare(`
-      INSERT INTO int_interviews (
+    await db.run(
+      `INSERT INTO int_interviews (
         id, organization_id, interview_code, title, candidate_id, job_id, round_name, round_order,
         scheduled_at_utc, ends_at_utc, duration_minutes, timezone, question_collection_id,
         selection_criteria_id, aggregation_mode, blind_evaluation, status, invite_token_hash,
         invite_expires_at, created_by, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Scheduled', ?, ?, ?, ?, ?)
-    `).run(
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Scheduled', ?, ?, ?, ?, ?)`,
       interviewId,
       ctx.organizationId,
       code,
@@ -343,39 +364,60 @@ export function createInterviewRouter(db: DatabaseSync) {
       now,
     );
 
-    const insPanel = db.prepare(`
-      INSERT INTO int_panels (id, organization_id, interview_id, user_id, is_lead, weightage, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-    d.interviewerIds.forEach((uid, idx) => {
+    for (const [idx, uid] of d.interviewerIds.entries()) {
       const isLead = d.leadInterviewerId ? uid === d.leadInterviewerId : idx === 0;
-      insPanel.run(`pan_${crypto.randomUUID().slice(0, 8)}`, ctx.organizationId, interviewId, uid, isLead ? 1 : 0, 1, now);
-    });
+      await db.run(
+        `INSERT INTO int_panels (id, organization_id, interview_id, user_id, is_lead, weightage, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `pan_${crypto.randomUUID().slice(0, 8)}`,
+        ctx.organizationId,
+        interviewId,
+        uid,
+        isLead ? 1 : 0,
+        1,
+        now,
+      );
+    }
 
-    // Provision meeting room
-    db.prepare(`
-      INSERT INTO mtg_rooms (id, organization_id, interview_id, room_name, provider, waiting_room_enabled, is_active, created_at)
-      VALUES (?, ?, ?, ?, 'webrtc-ws', 1, 1, ?)
-    `).run(`room_${crypto.randomUUID().slice(0, 8)}`, ctx.organizationId, interviewId, `talentgrid-${interviewId}`, now);
+    await db.run(
+      `INSERT INTO mtg_rooms (id, organization_id, interview_id, room_name, provider, waiting_room_enabled, is_active, created_at)
+       VALUES (?, ?, ?, ?, 'webrtc-ws', 1, 1, ?)`,
+      `room_${crypto.randomUUID().slice(0, 8)}`,
+      ctx.organizationId,
+      interviewId,
+      `talentgrid-${interviewId}`,
+      now,
+    );
 
-    // If a question collection was selected, pre-queue its questions
     if (d.questionCollectionId) {
-      const colItems = db
-        .prepare('SELECT question_id, sort_order FROM qb_question_collection_items WHERE collection_id = ? ORDER BY sort_order ASC')
-        .all(d.questionCollectionId) as Array<{ question_id: string; sort_order: number }>;
-      const insQueue = db.prepare(`
-        INSERT INTO qd_queues (id, organization_id, interview_id, question_id, sort_order, is_mandatory, status, added_by, created_at)
-        VALUES (?, ?, ?, ?, ?, 0, 'Queued', ?, ?)
-      `);
+      const colItems = await db.all<{ question_id: string; sort_order: number }>(
+        'SELECT question_id, sort_order FROM qb_question_collection_items WHERE collection_id = ? ORDER BY sort_order ASC',
+        d.questionCollectionId,
+      );
       for (const item of colItems) {
-        insQueue.run(`qq_${crypto.randomUUID().slice(0, 8)}`, ctx.organizationId, interviewId, item.question_id, item.sort_order, ctx.userId, now);
+        await db.run(
+          `INSERT INTO qd_queues (id, organization_id, interview_id, question_id, sort_order, is_mandatory, status, added_by, created_at)
+           VALUES (?, ?, ?, ?, ?, 0, 'Queued', ?, ?)`,
+          `qq_${crypto.randomUUID().slice(0, 8)}`,
+          ctx.organizationId,
+          interviewId,
+          item.question_id,
+          item.sort_order,
+          ctx.userId,
+          now,
+        );
       }
     }
 
-    db.prepare(`
-      INSERT INTO int_status_history (id, organization_id, interview_id, from_status, to_status, changed_by, reason, created_at)
-      VALUES (?, ?, ?, NULL, 'Scheduled', ?, 'Interview created', ?)
-    `).run(`ish_${crypto.randomUUID().slice(0, 8)}`, ctx.organizationId, interviewId, ctx.userId, now);
+    await db.run(
+      `INSERT INTO int_status_history (id, organization_id, interview_id, from_status, to_status, changed_by, reason, created_at)
+       VALUES (?, ?, ?, NULL, 'Scheduled', ?, 'Interview created', ?)`,
+      `ish_${crypto.randomUUID().slice(0, 8)}`,
+      ctx.organizationId,
+      interviewId,
+      ctx.userId,
+      now,
+    );
 
     if (d.sendInvitation) {
       const meetingUrl = `${getRuntimeConfig().appUrl}/?room=${interviewId}&invite=${inviteToken}`;
@@ -389,7 +431,7 @@ export function createInterviewRouter(db: DatabaseSync) {
       });
     }
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -400,7 +442,7 @@ export function createInterviewRouter(db: DatabaseSync) {
       metadata: { code, roundName: d.roundName, scheduledAtUtc: startIso },
     });
 
-    writeOutboxEvent(db, {
+    await writeOutboxEvent(db, {
       eventName: 'interview.scheduled',
       organizationId: ctx.organizationId,
       correlationId: req.correlationId || 'cor_unknown',
@@ -408,11 +450,11 @@ export function createInterviewRouter(db: DatabaseSync) {
       payload: { interviewId, candidateId: d.candidateId, scheduledAtUtc: startIso },
     });
 
-    const created = db.prepare('SELECT * FROM int_interviews WHERE id = ?').get(interviewId);
+    const created = await db.get('SELECT * FROM int_interviews WHERE id = ?', interviewId);
     return sendOk(res, req, svc, { interview: created, inviteToken }, undefined, 201);
   });
 
-  router.patch('/:id/status', (req: GatewayRequest, res) => {
+  router.patch('/:id/status', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'interview:write') && !hasPermission(ctx.permissions, 'interview:conduct')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Unauthorized to update interview lifecycle');
@@ -423,9 +465,11 @@ export function createInterviewRouter(db: DatabaseSync) {
       return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'Invalid status payload', parsed.error.flatten());
     }
 
-    const existing = db
-      .prepare('SELECT * FROM int_interviews WHERE id = ? AND organization_id = ?')
-      .get(req.params.id, ctx.organizationId) as Record<string, unknown> | undefined;
+    const existing = await db.get<Record<string, unknown>>(
+      'SELECT * FROM int_interviews WHERE id = ? AND organization_id = ?',
+      req.params.id,
+      ctx.organizationId,
+    );
     if (!existing) {
       return sendError(res, req, svc, 404, 'NOT_FOUND', 'Interview not found');
     }
@@ -433,20 +477,28 @@ export function createInterviewRouter(db: DatabaseSync) {
     const now = new Date().toISOString();
     const { status, reason, scheduledAtUtc } = parsed.data;
 
-    db.prepare(`
-      UPDATE int_interviews SET
+    await db.run(
+      `UPDATE int_interviews SET
         status = ?,
         scheduled_at_utc = COALESCE(?, scheduled_at_utc),
         started_at = CASE WHEN ? = 'In Progress' AND started_at IS NULL THEN ? ELSE started_at END,
         ended_at = CASE WHEN ? IN ('Completed', 'Evaluation Pending', 'Decision Pending', 'Closed') AND ended_at IS NULL THEN ? ELSE ended_at END,
         updated_at = ?
-      WHERE id = ? AND organization_id = ?
-    `).run(status, scheduledAtUtc ?? null, status, now, status, now, now, req.params.id, ctx.organizationId);
+       WHERE id = ? AND organization_id = ?`,
+      status,
+      scheduledAtUtc ?? null,
+      status,
+      now,
+      status,
+      now,
+      now,
+      req.params.id,
+      ctx.organizationId,
+    );
 
-    db.prepare(`
-      INSERT INTO int_status_history (id, organization_id, interview_id, from_status, to_status, changed_by, reason, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
+    await db.run(
+      `INSERT INTO int_status_history (id, organization_id, interview_id, from_status, to_status, changed_by, reason, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       `ish_${crypto.randomUUID().slice(0, 8)}`,
       ctx.organizationId,
       req.params.id,
@@ -457,7 +509,7 @@ export function createInterviewRouter(db: DatabaseSync) {
       now,
     );
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -468,7 +520,7 @@ export function createInterviewRouter(db: DatabaseSync) {
       metadata: { from: existing.status, to: status, reason },
     });
 
-    writeOutboxEvent(db, {
+    await writeOutboxEvent(db, {
       eventName: 'interview.status_changed',
       organizationId: ctx.organizationId,
       correlationId: req.correlationId || 'cor_unknown',
@@ -476,18 +528,20 @@ export function createInterviewRouter(db: DatabaseSync) {
       payload: { interviewId: req.params.id, from: existing.status, to: status },
     });
 
-    return sendOk(res, req, svc, { interview: db.prepare('SELECT * FROM int_interviews WHERE id = ?').get(req.params.id) });
+    return sendOk(res, req, svc, { interview: await db.get('SELECT * FROM int_interviews WHERE id = ?', req.params.id) });
   });
 
-  router.patch('/:id', (req: GatewayRequest, res) => {
+  router.patch('/:id', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'interview:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing interview:write permission');
     }
 
-    const existing = db
-      .prepare('SELECT * FROM int_interviews WHERE id = ? AND organization_id = ?')
-      .get(req.params.id, ctx.organizationId) as Record<string, unknown> | undefined;
+    const existing = await db.get<Record<string, unknown>>(
+      'SELECT * FROM int_interviews WHERE id = ? AND organization_id = ?',
+      req.params.id,
+      ctx.organizationId,
+    );
     if (!existing) {
       return sendError(res, req, svc, 404, 'NOT_FOUND', 'Interview not found');
     }
@@ -506,28 +560,30 @@ export function createInterviewRouter(db: DatabaseSync) {
     }
     const endIso = new Date(startMs + durationMinutes * 60 * 1000).toISOString();
 
-    const currentPanel = db
-      .prepare('SELECT user_id FROM int_panels WHERE interview_id = ?')
-      .all(req.params.id) as Array<{ user_id: string }>;
+    const currentPanel = await db.all<{ user_id: string }>(
+      'SELECT user_id FROM int_panels WHERE interview_id = ?',
+      req.params.id,
+    );
     const panelIds = d.interviewerIds ?? currentPanel.map((p) => p.user_id);
 
     for (const interviewerId of panelIds) {
-      const conflict = db
-        .prepare(
-          `SELECT i.interview_code, i.title
-           FROM int_interviews i
-           JOIN int_panels p ON p.interview_id = i.id
-           WHERE i.organization_id = ?
-             AND i.id != ?
-             AND p.user_id = ?
-             AND i.status IN ('Scheduled', 'Waiting', 'In Progress', 'Paused', 'Rescheduled')
-             AND i.scheduled_at_utc < ?
-             AND i.ends_at_utc > ?
-           LIMIT 1`,
-        )
-        .get(ctx.organizationId, req.params.id, interviewerId, endIso, startIso) as
-        | { interview_code: string; title: string }
-        | undefined;
+      const conflict = await db.get<{ interview_code: string; title: string }>(
+        `SELECT i.interview_code, i.title
+         FROM int_interviews i
+         JOIN int_panels p ON p.interview_id = i.id
+         WHERE i.organization_id = ?
+           AND i.id != ?
+           AND p.user_id = ?
+           AND i.status IN ('Scheduled', 'Waiting', 'In Progress', 'Paused', 'Rescheduled')
+           AND i.scheduled_at_utc < ?
+           AND i.ends_at_utc > ?
+         LIMIT 1`,
+        ctx.organizationId,
+        req.params.id,
+        interviewerId,
+        endIso,
+        startIso,
+      );
       if (conflict) {
         return sendError(
           res,
@@ -546,8 +602,8 @@ export function createInterviewRouter(db: DatabaseSync) {
         ? 'Rescheduled'
         : String(existing.status);
 
-    db.prepare(`
-      UPDATE int_interviews SET
+    await db.run(
+      `UPDATE int_interviews SET
         title = COALESCE(?, title),
         candidate_id = COALESCE(?, candidate_id),
         job_id = COALESCE(?, job_id),
@@ -557,14 +613,13 @@ export function createInterviewRouter(db: DatabaseSync) {
         ends_at_utc = ?,
         duration_minutes = ?,
         timezone = COALESCE(?, timezone),
-        question_collection_id = CASE WHEN ? THEN ? ELSE question_collection_id END,
-        selection_criteria_id = CASE WHEN ? THEN ? ELSE selection_criteria_id END,
+        question_collection_id = CASE WHEN ? = 1 THEN ? ELSE question_collection_id END,
+        selection_criteria_id = CASE WHEN ? = 1 THEN ? ELSE selection_criteria_id END,
         aggregation_mode = COALESCE(?, aggregation_mode),
         blind_evaluation = COALESCE(?, blind_evaluation),
         status = ?,
         updated_at = ?
-      WHERE id = ? AND organization_id = ?
-    `).run(
+       WHERE id = ? AND organization_id = ?`,
       d.title ?? null,
       d.candidateId ?? null,
       d.jobId ?? null,
@@ -587,18 +642,24 @@ export function createInterviewRouter(db: DatabaseSync) {
     );
 
     if (d.interviewerIds) {
-      db.prepare('DELETE FROM int_panels WHERE interview_id = ? AND organization_id = ?').run(req.params.id, ctx.organizationId);
-      const insPanel = db.prepare(`
-        INSERT INTO int_panels (id, organization_id, interview_id, user_id, is_lead, weightage, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `);
-      d.interviewerIds.forEach((uid, idx) => {
+      await db.run('DELETE FROM int_panels WHERE interview_id = ? AND organization_id = ?', req.params.id, ctx.organizationId);
+      for (const [idx, uid] of d.interviewerIds.entries()) {
         const isLead = d.leadInterviewerId ? uid === d.leadInterviewerId : idx === 0;
-        insPanel.run(`pan_${crypto.randomUUID().slice(0, 8)}`, ctx.organizationId, req.params.id, uid, isLead ? 1 : 0, 1, now);
-      });
+        await db.run(
+          `INSERT INTO int_panels (id, organization_id, interview_id, user_id, is_lead, weightage, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          `pan_${crypto.randomUUID().slice(0, 8)}`,
+          ctx.organizationId,
+          req.params.id,
+          uid,
+          isLead ? 1 : 0,
+          1,
+          now,
+        );
+      }
     }
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -609,53 +670,50 @@ export function createInterviewRouter(db: DatabaseSync) {
       metadata: { title: d.title ?? existing.title, scheduledAtUtc: startIso },
     });
 
-    return sendOk(res, req, svc, { interview: db.prepare('SELECT * FROM int_interviews WHERE id = ?').get(req.params.id) });
+    return sendOk(res, req, svc, { interview: await db.get('SELECT * FROM int_interviews WHERE id = ?', req.params.id) });
   });
 
-  router.delete('/:id', (req: GatewayRequest, res) => {
+  router.delete('/:id', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'interview:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing interview:write permission');
     }
 
-    const existing = db
-      .prepare('SELECT id, interview_code, title FROM int_interviews WHERE id = ? AND organization_id = ?')
-      .get(req.params.id, ctx.organizationId) as { id: string; interview_code: string; title: string } | undefined;
+    const existing = await db.get<{ id: string; interview_code: string; title: string }>(
+      'SELECT id, interview_code, title FROM int_interviews WHERE id = ? AND organization_id = ?',
+      req.params.id,
+      ctx.organizationId,
+    );
     if (!existing) {
       return sendError(res, req, svc, 404, 'NOT_FOUND', 'Interview not found');
     }
 
-    db.exec('BEGIN');
-    try {
-      const room = db.prepare('SELECT id FROM mtg_rooms WHERE interview_id = ?').get(req.params.id) as { id: string } | undefined;
+    await db.transaction(async (tx) => {
+      const room = await tx.get<{ id: string }>('SELECT id FROM mtg_rooms WHERE interview_id = ?', req.params.id);
       if (room) {
-        db.prepare('DELETE FROM mtg_participants WHERE room_id = ?').run(room.id);
-        db.prepare('DELETE FROM mtg_events WHERE room_id = ?').run(room.id);
-        db.prepare('DELETE FROM mtg_rooms WHERE id = ?').run(room.id);
+        await tx.run('DELETE FROM mtg_participants WHERE room_id = ?', room.id);
+        await tx.run('DELETE FROM mtg_events WHERE room_id = ?', room.id);
+        await tx.run('DELETE FROM mtg_rooms WHERE id = ?', room.id);
       }
-      db.prepare('DELETE FROM qd_queues WHERE interview_id = ?').run(req.params.id);
-      db.prepare('DELETE FROM qd_events WHERE interview_id = ?').run(req.params.id);
-      db.prepare('DELETE FROM qd_candidate_answers WHERE interview_id = ?').run(req.params.id);
-      db.prepare('DELETE FROM qd_code_submissions WHERE interview_id = ?').run(req.params.id);
-      db.prepare('DELETE FROM qd_chat_messages WHERE interview_id = ?').run(req.params.id);
-      db.prepare('DELETE FROM qd_published_questions WHERE interview_id = ?').run(req.params.id);
-      db.prepare('DELETE FROM asm_evaluation_history WHERE interview_id = ?').run(req.params.id);
-      db.prepare('DELETE FROM asm_question_evaluations WHERE interview_id = ?').run(req.params.id);
-      db.prepare('DELETE FROM asm_interviewer_scorecards WHERE interview_id = ?').run(req.params.id);
-      db.prepare('DELETE FROM eval_interview_results WHERE interview_id = ?').run(req.params.id);
-      db.prepare('DELETE FROM eval_hiring_decisions WHERE interview_id = ?').run(req.params.id);
-      db.prepare('DELETE FROM int_panels WHERE interview_id = ?').run(req.params.id);
-      db.prepare('DELETE FROM int_rounds WHERE interview_id = ?').run(req.params.id);
-      db.prepare('DELETE FROM int_participants WHERE interview_id = ?').run(req.params.id);
-      db.prepare('DELETE FROM int_status_history WHERE interview_id = ?').run(req.params.id);
-      db.prepare('DELETE FROM int_interviews WHERE id = ? AND organization_id = ?').run(req.params.id, ctx.organizationId);
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+      await tx.run('DELETE FROM qd_queues WHERE interview_id = ?', req.params.id);
+      await tx.run('DELETE FROM qd_events WHERE interview_id = ?', req.params.id);
+      await tx.run('DELETE FROM qd_candidate_answers WHERE interview_id = ?', req.params.id);
+      await tx.run('DELETE FROM qd_code_submissions WHERE interview_id = ?', req.params.id);
+      await tx.run('DELETE FROM qd_chat_messages WHERE interview_id = ?', req.params.id);
+      await tx.run('DELETE FROM qd_published_questions WHERE interview_id = ?', req.params.id);
+      await tx.run('DELETE FROM asm_evaluation_history WHERE interview_id = ?', req.params.id);
+      await tx.run('DELETE FROM asm_question_evaluations WHERE interview_id = ?', req.params.id);
+      await tx.run('DELETE FROM asm_interviewer_scorecards WHERE interview_id = ?', req.params.id);
+      await tx.run('DELETE FROM eval_interview_results WHERE interview_id = ?', req.params.id);
+      await tx.run('DELETE FROM eval_hiring_decisions WHERE interview_id = ?', req.params.id);
+      await tx.run('DELETE FROM int_panels WHERE interview_id = ?', req.params.id);
+      await tx.run('DELETE FROM int_rounds WHERE interview_id = ?', req.params.id);
+      await tx.run('DELETE FROM int_participants WHERE interview_id = ?', req.params.id);
+      await tx.run('DELETE FROM int_status_history WHERE interview_id = ?', req.params.id);
+      await tx.run('DELETE FROM int_interviews WHERE id = ? AND organization_id = ?', req.params.id, ctx.organizationId);
+    });
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -670,11 +728,13 @@ export function createInterviewRouter(db: DatabaseSync) {
   });
 
   // Generate RFC 5545 .ics calendar invitation download
-  router.get('/:id/calendar.ics', (req: GatewayRequest, res) => {
+  router.get('/:id/calendar.ics', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
-    const iv = db
-      .prepare('SELECT * FROM int_interviews WHERE id = ? AND organization_id = ?')
-      .get(req.params.id, ctx.organizationId) as Record<string, string> | undefined;
+    const iv = await db.get<Record<string, string>>(
+      'SELECT * FROM int_interviews WHERE id = ? AND organization_id = ?',
+      req.params.id,
+      ctx.organizationId,
+    );
     if (!iv) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Interview not found');
 
     const fmt = (iso: string) => new Date(iso).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');

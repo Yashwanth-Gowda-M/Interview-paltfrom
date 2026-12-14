@@ -1,6 +1,6 @@
 import express, { type NextFunction, type Response } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
-import { SERVICE_CATALOG } from '../../packages/configuration/index.ts';
+import type { AppDatabase } from '../../database/runtime-db.ts';
+import { getRuntimeConfig, SERVICE_CATALOG } from '../../packages/configuration/index.ts';
 import { createCorrelationId } from '../../packages/event-contracts/index.ts';
 import { signServiceHeader } from '../../packages/security/index.ts';
 import { sendError, type GatewayRequest } from '../../packages/api-client/service-kit.ts';
@@ -52,7 +52,7 @@ function createRateLimiter(maxRequests: number, windowMs: number) {
   };
 }
 
-export function createApiGateway(db: DatabaseSync, broadcastToRoom?: RoomBroadcaster) {
+export function createApiGateway(db: AppDatabase, broadcastToRoom?: RoomBroadcaster) {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '8mb' }));
@@ -81,10 +81,16 @@ export function createApiGateway(db: DatabaseSync, broadcastToRoom?: RoomBroadca
     const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     const token = bearerToken || cookieToken || '';
 
-    if (token) {
-      req.authContext = buildAuthContext(db, token) || undefined;
+    if (!token) {
+      return next();
     }
-    next();
+
+    buildAuthContext(db, token)
+      .then((ctx) => {
+        req.authContext = ctx || undefined;
+        next();
+      })
+      .catch(next);
   });
 
   // CSRF check for cookie-authenticated state-changing requests
@@ -129,22 +135,38 @@ export function createApiGateway(db: DatabaseSync, broadcastToRoom?: RoomBroadca
   v1.use(verifyCsrf);
 
   // Gateway & Microservice Health Registry
-  v1.get('/health', (req: GatewayRequest, res) => {
-    res.json({
-      success: true,
-      data: {
-        gateway: 'healthy',
-        timestamp: new Date().toISOString(),
-        services: SERVICE_CATALOG.map((s) => ({
-          name: s.name,
-          displayName: s.displayName,
-          schema: s.schema,
-          basePath: s.basePath,
-          status: 'healthy',
-        })),
-      },
-      meta: { correlationId: req.correlationId || 'cor_health', timestamp: new Date().toISOString() },
-    });
+  v1.get('/health', (req: GatewayRequest, res, next) => {
+    db.get<{ ok: number }>('SELECT 1 AS ok')
+      .then((row) => {
+        const cfg = getRuntimeConfig();
+        res.json({
+          success: true,
+          data: {
+            gateway: 'healthy',
+            timestamp: new Date().toISOString(),
+            database: {
+              dialect: db.dialect,
+              connected: Boolean(row?.ok === 1),
+              persistence:
+                db.dialect === 'postgres'
+                  ? 'postgresql'
+                  : process.env.VERCEL
+                    ? 'ephemeral-sqlite-tmp'
+                    : 'local-sqlite',
+              postgresConfigured: Boolean(cfg.databaseUrl),
+            },
+            services: SERVICE_CATALOG.map((s) => ({
+              name: s.name,
+              displayName: s.displayName,
+              schema: s.schema,
+              basePath: s.basePath,
+              status: 'healthy',
+            })),
+          },
+          meta: { correlationId: req.correlationId || 'cor_health', timestamp: new Date().toISOString() },
+        });
+      })
+      .catch(next);
   });
 
   // OpenAPI 3.1 Specification

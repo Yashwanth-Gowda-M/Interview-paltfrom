@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
-import type { Request, Response } from 'express';
+import express, { type NextFunction, type Request, type Response, type Router } from 'express';
+import type { AppDatabase } from '../../database/runtime-db.ts';
 import { DEFAULT_GRADING_SCALE } from '../configuration/index.ts';
 import { buildDomainEvent, type DomainEventName } from '../event-contracts/index.ts';
 import { redactSensitiveFields } from '../security/index.ts';
@@ -9,6 +9,34 @@ import type { ApiMeta, AuthenticatedContext, GradingRange } from '../shared-type
 export interface GatewayRequest extends Request {
   correlationId?: string;
   authContext?: AuthenticatedContext;
+}
+
+type AsyncRouteHandler = (req: GatewayRequest, res: Response, next: NextFunction) => unknown;
+
+/**
+ * Wraps Express 4 HTTP route handlers so rejected promises from async DB queries
+ * automatically propagate to the centralized API Gateway error handler.
+ */
+export function createServiceRouter(): Router {
+  const router = express.Router();
+  const methods = ['get', 'post', 'put', 'patch', 'delete'] as const;
+  for (const method of methods) {
+    const original = router[method].bind(router);
+    (router as unknown as Record<string, (...args: unknown[]) => Router>)[method] = (
+      pathArg: unknown,
+      ...rawHandlers: unknown[]
+    ) => {
+      const wrapped = rawHandlers.map((fn) => {
+        if (typeof fn !== 'function' || fn.length === 4) return fn;
+        const handler = fn as AsyncRouteHandler;
+        return (req: GatewayRequest, res: Response, next: NextFunction) => {
+          Promise.resolve(handler(req, res, next)).catch(next);
+        };
+      });
+      return (original as (...args: unknown[]) => Router)(pathArg, ...wrapped);
+    };
+  }
+  return router;
 }
 
 export function buildMeta(req: GatewayRequest, service: string, extra?: Partial<ApiMeta>): ApiMeta {
@@ -44,8 +72,8 @@ export function sendError(
   });
 }
 
-export function writeOutboxEvent(
-  db: DatabaseSync,
+export async function writeOutboxEvent(
+  db: AppDatabase,
   params: {
     eventName: DomainEventName;
     organizationId: string;
@@ -60,12 +88,11 @@ export function writeOutboxEvent(
     payload: redactSensitiveFields(params.payload),
   });
   try {
-    db.prepare(`
-      INSERT OR IGNORE INTO evt_outbox_events (
+    await db.run(
+      `INSERT OR IGNORE INTO evt_outbox_events (
         id, event_name, organization_id, correlation_id, idempotency_key,
         producer_service, payload_json, status, attempts, created_at, processed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'processed', 1, ?, ?)
-    `).run(
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'processed', 1, ?, ?)`,
       evt.eventId,
       evt.eventName,
       evt.organizationId,
@@ -76,18 +103,20 @@ export function writeOutboxEvent(
       evt.occurredAt,
       evt.occurredAt,
     );
-    db.prepare(`
-      INSERT OR IGNORE INTO evt_processed_events (event_id, consumer_service, processed_at)
-      VALUES (?, 'event-bus', ?)
-    `).run(evt.eventId, evt.occurredAt);
+    await db.run(
+      `INSERT OR IGNORE INTO evt_processed_events (event_id, consumer_service, processed_at)
+       VALUES (?, 'event-bus', ?)`,
+      evt.eventId,
+      evt.occurredAt,
+    );
   } catch (err) {
     console.error('Outbox event insert failed:', err);
   }
   return evt;
 }
 
-export function appendAuditLog(
-  db: DatabaseSync,
+export async function appendAuditLog(
+  db: AppDatabase,
   params: {
     organizationId: string;
     actorId: string;
@@ -98,14 +127,13 @@ export function appendAuditLog(
     correlationId: string;
     metadata?: Record<string, unknown>;
   },
-) {
+): Promise<void> {
   const safeMeta = redactSensitiveFields(params.metadata || {});
-  db.prepare(`
-    INSERT INTO audit_logs (
+  await db.run(
+    `INSERT INTO audit_logs (
       id, organization_id, actor_id, actor_email, action, resource_type,
       resource_id, correlation_id, metadata_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     `aud_${crypto.randomUUID()}`,
     params.organizationId,
     params.actorId,
@@ -119,8 +147,8 @@ export function appendAuditLog(
   );
 }
 
-export function appendSecurityEvent(
-  db: DatabaseSync,
+export async function appendSecurityEvent(
+  db: AppDatabase,
   params: {
     organizationId?: string;
     actorId?: string;
@@ -129,12 +157,11 @@ export function appendSecurityEvent(
     correlationId: string;
     details?: Record<string, unknown>;
   },
-) {
-  db.prepare(`
-    INSERT INTO audit_security_events (
+): Promise<void> {
+  await db.run(
+    `INSERT INTO audit_security_events (
       id, organization_id, actor_id, event_type, severity, correlation_id, details_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     `sec_${crypto.randomUUID()}`,
     params.organizationId || null,
     params.actorId || null,
@@ -158,10 +185,11 @@ export function computeGrade(percentage: number, scale: GradingRange[] = DEFAULT
   return clamped >= 100 ? 'A+' : 'F';
 }
 
-export function getOrgGradingScale(db: DatabaseSync, organizationId: string): GradingRange[] {
-  const row = db.prepare('SELECT grading_scale_json FROM org_settings WHERE organization_id = ?').get(organizationId) as
-    | { grading_scale_json: string }
-    | undefined;
+export async function getOrgGradingScale(db: AppDatabase, organizationId: string): Promise<GradingRange[]> {
+  const row = await db.get<{ grading_scale_json: string }>(
+    'SELECT grading_scale_json FROM org_settings WHERE organization_id = ?',
+    organizationId,
+  );
   if (!row) return DEFAULT_GRADING_SCALE;
   try {
     return JSON.parse(row.grading_scale_json) as GradingRange[];

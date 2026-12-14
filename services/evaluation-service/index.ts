@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
-import express from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { AppDatabase } from '../../database/runtime-db.ts';
 import {
   CreateSelectionCriteriaSchema,
   HiringDecisionSchema,
@@ -8,6 +7,7 @@ import {
 import {
   appendAuditLog,
   computeGrade,
+  createServiceRouter,
   getOrgGradingScale,
   sendError,
   sendOk,
@@ -19,6 +19,7 @@ import {
   EvaluationResultStatus,
   HiringDecisionStatus,
   RoleCode,
+  type GradingRange,
   type RuleEvaluationTrace,
   type SelectionModuleRule,
   type SelectionRuleDefinition,
@@ -58,7 +59,7 @@ export function evaluateDeterministicCriteria(params: {
   };
   moduleRules: SelectionModuleRule[];
   additionalRules: SelectionRuleDefinition[];
-  gradingScale: ReturnType<typeof getOrgGradingScale>;
+  gradingScale: GradingRange[];
 }) {
   const { publishedQuestions, evaluations, panelWeights, aggregationMode, criteria, moduleRules, additionalRules, gradingScale } = params;
 
@@ -304,8 +305,8 @@ export function evaluateDeterministicCriteria(params: {
   };
 }
 
-export function createEvaluationRouter(db: DatabaseSync) {
-  const router = express.Router();
+export function createEvaluationRouter(db: AppDatabase) {
+  const router = createServiceRouter();
   const svc = 'evaluation-service';
 
   router.get('/health', (_req, res) => {
@@ -313,27 +314,26 @@ export function createEvaluationRouter(db: DatabaseSync) {
   });
 
   // List Selection Criteria
-  router.get('/criteria', (req: GatewayRequest, res) => {
+  router.get('/criteria', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'criteria:read')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing criteria:read permission');
     }
 
-    const criteria = db
-      .prepare(
-        `SELECT sc.*, sr.module_rules_json, sr.additional_rules_json
-         FROM eval_selection_criteria sc
-         JOIN eval_selection_rules sr ON sr.criteria_id = sc.id AND sr.version = sc.current_version
-         WHERE sc.organization_id = ?
-         ORDER BY sc.updated_at DESC`,
-      )
-      .all(ctx.organizationId);
+    const criteria = await db.all(
+      `SELECT sc.*, sr.module_rules_json, sr.additional_rules_json
+       FROM eval_selection_criteria sc
+       JOIN eval_selection_rules sr ON sr.criteria_id = sc.id AND sr.version = sc.current_version
+       WHERE sc.organization_id = ?
+       ORDER BY sc.updated_at DESC`,
+      ctx.organizationId,
+    );
 
     return sendOk(res, req, svc, { criteria });
   });
 
   // Create Selection Criteria (validates module weightages sum to 100%)
-  router.post('/criteria', (req: GatewayRequest, res) => {
+  router.post('/criteria', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'criteria:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing criteria:write permission');
@@ -360,38 +360,48 @@ export function createEvaluationRouter(db: DatabaseSync) {
     const id = `crit_${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
 
-    db.prepare(`
-      INSERT INTO eval_selection_criteria (
-        id, organization_id, name, job_role, overall_passing_score, minimum_evaluated_questions,
-        minimum_assessment_coverage_pct, max_failed_critical_questions, skipped_denominator_policy,
-        current_version, created_by, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-    `).run(
-      id,
-      ctx.organizationId,
-      d.name,
-      d.jobRole,
-      d.overallPassingScore,
-      d.minimumEvaluatedQuestions,
-      d.minimumAssessmentCoveragePct,
-      d.maxFailedCriticalQuestions,
-      d.skippedDenominatorPolicy,
-      ctx.userId,
-      now,
-      now,
-    );
+    await db.transaction(async (tx) => {
+      await tx.run(
+        `INSERT INTO eval_selection_criteria (
+          id, organization_id, name, job_role, overall_passing_score, minimum_evaluated_questions,
+          minimum_assessment_coverage_pct, max_failed_critical_questions, skipped_denominator_policy,
+          current_version, created_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+        id,
+        ctx.organizationId,
+        d.name,
+        d.jobRole,
+        d.overallPassingScore,
+        d.minimumEvaluatedQuestions,
+        d.minimumAssessmentCoveragePct,
+        d.maxFailedCriticalQuestions,
+        d.skippedDenominatorPolicy,
+        ctx.userId,
+        now,
+        now,
+      );
 
-    db.prepare(`
-      INSERT INTO eval_selection_rules (id, criteria_id, version, module_rules_json, additional_rules_json)
-      VALUES (?, ?, 1, ?, ?)
-    `).run(`rul_${crypto.randomUUID().slice(0, 8)}`, id, JSON.stringify(d.moduleRules), JSON.stringify(d.additionalRules));
+      await tx.run(
+        `INSERT INTO eval_selection_rules (id, criteria_id, version, module_rules_json, additional_rules_json)
+         VALUES (?, ?, 1, ?, ?)`,
+        `rul_${crypto.randomUUID().slice(0, 8)}`,
+        id,
+        JSON.stringify(d.moduleRules),
+        JSON.stringify(d.additionalRules),
+      );
 
-    db.prepare(`
-      INSERT INTO eval_criteria_versions (id, criteria_id, version, snapshot_json, created_by, created_at)
-      VALUES (?, ?, 1, ?, ?, ?)
-    `).run(`cver_${crypto.randomUUID().slice(0, 8)}`, id, JSON.stringify(d), ctx.userId, now);
+      await tx.run(
+        `INSERT INTO eval_criteria_versions (id, criteria_id, version, snapshot_json, created_by, created_at)
+         VALUES (?, ?, 1, ?, ?, ?)`,
+        `cver_${crypto.randomUUID().slice(0, 8)}`,
+        id,
+        JSON.stringify(d),
+        ctx.userId,
+        now,
+      );
+    });
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -406,15 +416,17 @@ export function createEvaluationRouter(db: DatabaseSync) {
   });
 
   // Update Selection Criteria (creates new version and validates 100% module weightages)
-  router.patch('/criteria/:id', (req: GatewayRequest, res) => {
+  router.patch('/criteria/:id', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'criteria:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing criteria:write permission');
     }
 
-    const existing = db
-      .prepare('SELECT * FROM eval_selection_criteria WHERE id = ? AND organization_id = ?')
-      .get(req.params.id, ctx.organizationId) as { id: string; current_version: number } | undefined;
+    const existing = await db.get<{ id: string; current_version: number }>(
+      'SELECT * FROM eval_selection_criteria WHERE id = ? AND organization_id = ?',
+      req.params.id,
+      ctx.organizationId,
+    );
     if (!existing) {
       return sendError(res, req, svc, 404, 'NOT_FOUND', 'Selection criteria not found');
     }
@@ -440,43 +452,55 @@ export function createEvaluationRouter(db: DatabaseSync) {
     const nextVersion = Number(existing.current_version || 1) + 1;
     const now = new Date().toISOString();
 
-    db.prepare(`
-      UPDATE eval_selection_criteria SET
-        name = ?,
-        job_role = ?,
-        overall_passing_score = ?,
-        minimum_evaluated_questions = ?,
-        minimum_assessment_coverage_pct = ?,
-        max_failed_critical_questions = ?,
-        skipped_denominator_policy = ?,
-        current_version = ?,
-        updated_at = ?
-      WHERE id = ? AND organization_id = ?
-    `).run(
-      d.name,
-      d.jobRole,
-      d.overallPassingScore,
-      d.minimumEvaluatedQuestions,
-      d.minimumAssessmentCoveragePct,
-      d.maxFailedCriticalQuestions,
-      d.skippedDenominatorPolicy,
-      nextVersion,
-      now,
-      existing.id,
-      ctx.organizationId,
-    );
+    await db.transaction(async (tx) => {
+      await tx.run(
+        `UPDATE eval_selection_criteria SET
+          name = ?,
+          job_role = ?,
+          overall_passing_score = ?,
+          minimum_evaluated_questions = ?,
+          minimum_assessment_coverage_pct = ?,
+          max_failed_critical_questions = ?,
+          skipped_denominator_policy = ?,
+          current_version = ?,
+          updated_at = ?
+        WHERE id = ? AND organization_id = ?`,
+        d.name,
+        d.jobRole,
+        d.overallPassingScore,
+        d.minimumEvaluatedQuestions,
+        d.minimumAssessmentCoveragePct,
+        d.maxFailedCriticalQuestions,
+        d.skippedDenominatorPolicy,
+        nextVersion,
+        now,
+        existing.id,
+        ctx.organizationId,
+      );
 
-    db.prepare(`
-      INSERT INTO eval_selection_rules (id, criteria_id, version, module_rules_json, additional_rules_json)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(`rul_${crypto.randomUUID().slice(0, 8)}`, existing.id, nextVersion, JSON.stringify(d.moduleRules), JSON.stringify(d.additionalRules));
+      await tx.run(
+        `INSERT INTO eval_selection_rules (id, criteria_id, version, module_rules_json, additional_rules_json)
+         VALUES (?, ?, ?, ?, ?)`,
+        `rul_${crypto.randomUUID().slice(0, 8)}`,
+        existing.id,
+        nextVersion,
+        JSON.stringify(d.moduleRules),
+        JSON.stringify(d.additionalRules),
+      );
 
-    db.prepare(`
-      INSERT INTO eval_criteria_versions (id, criteria_id, version, snapshot_json, created_by, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(`cver_${crypto.randomUUID().slice(0, 8)}`, existing.id, nextVersion, JSON.stringify(d), ctx.userId, now);
+      await tx.run(
+        `INSERT INTO eval_criteria_versions (id, criteria_id, version, snapshot_json, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        `cver_${crypto.randomUUID().slice(0, 8)}`,
+        existing.id,
+        nextVersion,
+        JSON.stringify(d),
+        ctx.userId,
+        now,
+      );
+    });
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -491,32 +515,38 @@ export function createEvaluationRouter(db: DatabaseSync) {
   });
 
   // Delete Selection Criteria
-  router.delete('/criteria/:id', (req: GatewayRequest, res) => {
+  router.delete('/criteria/:id', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'criteria:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing criteria:write permission');
     }
 
-    const existing = db
-      .prepare('SELECT id, name FROM eval_selection_criteria WHERE id = ? AND organization_id = ?')
-      .get(req.params.id, ctx.organizationId) as { id: string; name: string } | undefined;
+    const existing = await db.get<{ id: string; name: string }>(
+      'SELECT id, name FROM eval_selection_criteria WHERE id = ? AND organization_id = ?',
+      req.params.id,
+      ctx.organizationId,
+    );
     if (!existing) {
       return sendError(res, req, svc, 404, 'NOT_FOUND', 'Selection criteria not found');
     }
 
-    db.prepare('UPDATE job_profiles SET selection_criteria_id = NULL WHERE selection_criteria_id = ? AND organization_id = ?').run(
-      existing.id,
-      ctx.organizationId,
-    );
-    db.prepare('UPDATE int_interviews SET selection_criteria_id = NULL WHERE selection_criteria_id = ? AND organization_id = ?').run(
-      existing.id,
-      ctx.organizationId,
-    );
-    db.prepare('DELETE FROM eval_selection_rules WHERE criteria_id = ?').run(existing.id);
-    db.prepare('DELETE FROM eval_criteria_versions WHERE criteria_id = ?').run(existing.id);
-    db.prepare('DELETE FROM eval_selection_criteria WHERE id = ? AND organization_id = ?').run(existing.id, ctx.organizationId);
+    await db.transaction(async (tx) => {
+      await tx.run(
+        'UPDATE job_profiles SET selection_criteria_id = NULL WHERE selection_criteria_id = ? AND organization_id = ?',
+        existing.id,
+        ctx.organizationId,
+      );
+      await tx.run(
+        'UPDATE int_interviews SET selection_criteria_id = NULL WHERE selection_criteria_id = ? AND organization_id = ?',
+        existing.id,
+        ctx.organizationId,
+      );
+      await tx.run('DELETE FROM eval_selection_rules WHERE criteria_id = ?', existing.id);
+      await tx.run('DELETE FROM eval_criteria_versions WHERE criteria_id = ?', existing.id);
+      await tx.run('DELETE FROM eval_selection_criteria WHERE id = ? AND organization_id = ?', existing.id, ctx.organizationId);
+    });
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -531,43 +561,45 @@ export function createEvaluationRouter(db: DatabaseSync) {
   });
 
   // Run deterministic Selection Criteria Engine on an interview
-  router.post('/:interviewId/run', (req: GatewayRequest, res) => {
+  router.post('/:interviewId/run', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'evaluation:run') && !hasPermission(ctx.permissions, 'assessment:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Unauthorized to run selection evaluation');
     }
 
-    const interview = db
-      .prepare('SELECT * FROM int_interviews WHERE id = ? AND organization_id = ?')
-      .get(req.params.interviewId, ctx.organizationId) as Record<string, unknown> | undefined;
+    const interview = await db.get<Record<string, unknown>>(
+      'SELECT * FROM int_interviews WHERE id = ? AND organization_id = ?',
+      req.params.interviewId,
+      ctx.organizationId,
+    );
     if (!interview) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Interview not found');
 
     const criteriaId = String((req.body as { criteriaId?: string })?.criteriaId || interview.selection_criteria_id || '');
-    const criteria = db
-      .prepare('SELECT * FROM eval_selection_criteria WHERE id = ? AND organization_id = ?')
-      .get(criteriaId, ctx.organizationId) as
-      | {
-          id: string;
-          current_version: number;
-          overall_passing_score: number;
-          minimum_evaluated_questions: number;
-          minimum_assessment_coverage_pct: number;
-          max_failed_critical_questions: number;
-          skipped_denominator_policy: string;
-        }
-      | undefined;
+    const criteria = await db.get<{
+      id: string;
+      current_version: number;
+      overall_passing_score: number;
+      minimum_evaluated_questions: number;
+      minimum_assessment_coverage_pct: number;
+      max_failed_critical_questions: number;
+      skipped_denominator_policy: string;
+    }>(
+      'SELECT * FROM eval_selection_criteria WHERE id = ? AND organization_id = ?',
+      criteriaId,
+      ctx.organizationId,
+    );
 
     if (!criteria) {
       return sendError(res, req, svc, 400, 'CRITERIA_REQUIRED', 'Selection criteria must be configured before evaluating.');
     }
 
-    const rulesRow = db
-      .prepare('SELECT module_rules_json, additional_rules_json FROM eval_selection_rules WHERE criteria_id = ? AND version = ?')
-      .get(criteria.id, criteria.current_version) as { module_rules_json: string; additional_rules_json: string };
+    const rulesRow = (await db.get<{ module_rules_json: string; additional_rules_json: string }>(
+      'SELECT module_rules_json, additional_rules_json FROM eval_selection_rules WHERE criteria_id = ? AND version = ?',
+      criteria.id,
+      criteria.current_version,
+    ))!;
 
-    const publishedQuestions = db
-      .prepare('SELECT id, module, topic, max_marks, is_mandatory, is_critical, status FROM qd_published_questions WHERE interview_id = ?')
-      .all(String(interview.id)) as Array<{
+    const publishedQuestions = await db.all<{
       id: string;
       module: string;
       topic: string;
@@ -575,15 +607,12 @@ export function createEvaluationRouter(db: DatabaseSync) {
       is_mandatory: number;
       is_critical: number;
       status: string;
-    }>;
+    }>(
+      'SELECT id, module, topic, max_marks, is_mandatory, is_critical, status FROM qd_published_questions WHERE interview_id = ?',
+      String(interview.id),
+    );
 
-    const evaluations = db
-      .prepare(
-        `SELECT published_question_id, interviewer_id, outcome_type, awarded_marks, max_marks,
-                communication, practical_knowledge, technical_accuracy
-         FROM asm_question_evaluations WHERE interview_id = ?`,
-      )
-      .all(String(interview.id)) as Array<{
+    const evaluations = await db.all<{
       published_question_id: string;
       interviewer_id: string;
       outcome_type: string;
@@ -592,12 +621,19 @@ export function createEvaluationRouter(db: DatabaseSync) {
       communication: number;
       practical_knowledge: number;
       technical_accuracy: number;
-    }>;
+    }>(
+      `SELECT published_question_id, interviewer_id, outcome_type, awarded_marks, max_marks,
+              communication, practical_knowledge, technical_accuracy
+       FROM asm_question_evaluations WHERE interview_id = ?`,
+      String(interview.id),
+    );
 
-    const panelRows = db
-      .prepare('SELECT user_id, weightage FROM int_panels WHERE interview_id = ?')
-      .all(String(interview.id)) as Array<{ user_id: string; weightage: number }>;
-    const panelWeights = Object.fromEntries(panelRows.map((p) => [p.user_id, p.weightage]));
+    const panelRows = await db.all<{ user_id: string; weightage: number }>(
+      'SELECT user_id, weightage FROM int_panels WHERE interview_id = ?',
+      String(interview.id),
+    );
+    const panelWeights = Object.fromEntries(panelRows.map((p) => [p.user_id, Number(p.weightage)]));
+    const gradingScale = await getOrgGradingScale(db, ctx.organizationId);
 
     const result = evaluateDeterministicCriteria({
       publishedQuestions,
@@ -607,14 +643,14 @@ export function createEvaluationRouter(db: DatabaseSync) {
       criteria,
       moduleRules: JSON.parse(rulesRow.module_rules_json) as SelectionModuleRule[],
       additionalRules: JSON.parse(rulesRow.additional_rules_json) as SelectionRuleDefinition[],
-      gradingScale: getOrgGradingScale(db, ctx.organizationId),
+      gradingScale,
     });
 
     const resultId = `res_${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
 
-    db.prepare(`
-      INSERT INTO eval_interview_results (
+    await db.run(
+      `INSERT INTO eval_interview_results (
         id, organization_id, interview_id, criteria_id, criteria_version, eligibility_status,
         overall_percentage, weighted_percentage, grade, module_breakdown_json, rule_results_json,
         coverage_json, evaluated_at
@@ -629,8 +665,7 @@ export function createEvaluationRouter(db: DatabaseSync) {
         module_breakdown_json = excluded.module_breakdown_json,
         rule_results_json = excluded.rule_results_json,
         coverage_json = excluded.coverage_json,
-        evaluated_at = excluded.evaluated_at
-    `).run(
+        evaluated_at = excluded.evaluated_at`,
       resultId,
       ctx.organizationId,
       String(interview.id),
@@ -646,12 +681,13 @@ export function createEvaluationRouter(db: DatabaseSync) {
       now,
     );
 
-    db.prepare("UPDATE int_interviews SET status = 'Decision Pending', updated_at = ? WHERE id = ? AND status IN ('Completed', 'Evaluation Pending', 'In Progress')").run(
+    await db.run(
+      "UPDATE int_interviews SET status = 'Decision Pending', updated_at = ? WHERE id = ? AND status IN ('Completed', 'Evaluation Pending', 'In Progress')",
       now,
       String(interview.id),
     );
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -662,7 +698,7 @@ export function createEvaluationRouter(db: DatabaseSync) {
       metadata: { status: result.eligibilityStatus, weightedPercentage: result.weightedPercentage, criteriaVersion: criteria.current_version },
     });
 
-    writeOutboxEvent(db, {
+    await writeOutboxEvent(db, {
       eventName: 'evaluation.completed',
       organizationId: ctx.organizationId,
       correlationId: req.correlationId || 'cor_unknown',
@@ -674,29 +710,28 @@ export function createEvaluationRouter(db: DatabaseSync) {
   });
 
   // Hiring Manager Final Decision (with mandatory justification when overriding automated eligibility)
-  router.get('/decisions', (req: GatewayRequest, res) => {
+  router.get('/decisions', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'scorecard:read')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing scorecard:read permission');
     }
 
-    const items = db
-      .prepare(
-        `SELECT i.id as interview_id, i.interview_code, i.title, i.round_name, i.status as interview_status,
-                c.id as candidate_id, c.full_name as candidate_name, c.email as candidate_email,
-                j.title as job_title,
-                er.eligibility_status, er.overall_percentage, er.weighted_percentage, er.grade,
-                er.module_breakdown_json, er.rule_results_json, er.coverage_json,
-                hd.decision, hd.is_override, hd.override_reason, hd.remarks as decision_remarks, hd.decided_at
-         FROM int_interviews i
-         JOIN cand_candidates c ON c.id = i.candidate_id
-         JOIN job_profiles j ON j.id = i.job_id
-         LEFT JOIN eval_interview_results er ON er.interview_id = i.id
-         LEFT JOIN eval_hiring_decisions hd ON hd.interview_id = i.id
-         WHERE i.organization_id = ?
-         ORDER BY i.scheduled_at_utc DESC`,
-      )
-      .all(ctx.organizationId);
+    const items = await db.all(
+      `SELECT i.id as interview_id, i.interview_code, i.title, i.round_name, i.status as interview_status,
+              c.id as candidate_id, c.full_name as candidate_name, c.email as candidate_email,
+              j.title as job_title,
+              er.eligibility_status, er.overall_percentage, er.weighted_percentage, er.grade,
+              er.module_breakdown_json, er.rule_results_json, er.coverage_json,
+              hd.decision, hd.is_override, hd.override_reason, hd.remarks as decision_remarks, hd.decided_at
+       FROM int_interviews i
+       JOIN cand_candidates c ON c.id = i.candidate_id
+       JOIN job_profiles j ON j.id = i.job_id
+       LEFT JOIN eval_interview_results er ON er.interview_id = i.id
+       LEFT JOIN eval_hiring_decisions hd ON hd.interview_id = i.id
+       WHERE i.organization_id = ?
+       ORDER BY i.scheduled_at_utc DESC`,
+      ctx.organizationId,
+    );
 
     return sendOk(res, req, svc, { items });
   });
@@ -712,21 +747,22 @@ export function createEvaluationRouter(db: DatabaseSync) {
       return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'Invalid hiring decision payload', parsed.error.flatten());
     }
 
-    const interview = db
-      .prepare(
-        `SELECT i.*, c.email as candidate_email, c.full_name as candidate_name, j.title as job_title
-         FROM int_interviews i
-         JOIN cand_candidates c ON c.id = i.candidate_id
-         JOIN job_profiles j ON j.id = i.job_id
-         WHERE i.id = ? AND i.organization_id = ?`,
-      )
-      .get(req.params.interviewId, ctx.organizationId) as Record<string, string> | undefined;
+    const interview = await db.get<Record<string, string>>(
+      `SELECT i.*, c.email as candidate_email, c.full_name as candidate_name, j.title as job_title
+       FROM int_interviews i
+       JOIN cand_candidates c ON c.id = i.candidate_id
+       JOIN job_profiles j ON j.id = i.job_id
+       WHERE i.id = ? AND i.organization_id = ?`,
+      req.params.interviewId,
+      ctx.organizationId,
+    );
 
     if (!interview) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Interview not found');
 
-    const evalRes = db
-      .prepare('SELECT eligibility_status FROM eval_interview_results WHERE interview_id = ?')
-      .get(interview.id) as { eligibility_status: string } | undefined;
+    const evalRes = await db.get<{ eligibility_status: string }>(
+      'SELECT eligibility_status FROM eval_interview_results WHERE interview_id = ?',
+      interview.id,
+    );
 
     const automatedStatus = evalRes?.eligibility_status || EvaluationResultStatus.EVALUATION_PENDING;
     const { decision, remarks, overrideReason, notifyCandidate } = parsed.data;
@@ -751,8 +787,8 @@ export function createEvaluationRouter(db: DatabaseSync) {
     const now = new Date().toISOString();
     const decisionId = `dec_${crypto.randomUUID().slice(0, 8)}`;
 
-    db.prepare(`
-      INSERT INTO eval_hiring_decisions (
+    await db.run(
+      `INSERT INTO eval_hiring_decisions (
         id, organization_id, interview_id, candidate_id, automated_status, decision,
         is_override, override_reason, remarks, decided_by, decided_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -763,8 +799,7 @@ export function createEvaluationRouter(db: DatabaseSync) {
         override_reason = excluded.override_reason,
         remarks = excluded.remarks,
         decided_by = excluded.decided_by,
-        decided_at = excluded.decided_at
-    `).run(
+        decided_at = excluded.decided_at`,
       decisionId,
       ctx.organizationId,
       interview.id,
@@ -778,8 +813,9 @@ export function createEvaluationRouter(db: DatabaseSync) {
       now,
     );
 
-    db.prepare("UPDATE int_interviews SET status = 'Closed', updated_at = ? WHERE id = ?").run(now, interview.id);
-    db.prepare('UPDATE cand_candidates SET final_hiring_status = ?, updated_at = ? WHERE id = ?').run(
+    await db.run("UPDATE int_interviews SET status = 'Closed', updated_at = ? WHERE id = ?", now, interview.id);
+    await db.run(
+      'UPDATE cand_candidates SET final_hiring_status = ?, updated_at = ? WHERE id = ?',
       decision,
       now,
       interview.candidate_id,
@@ -797,7 +833,7 @@ export function createEvaluationRouter(db: DatabaseSync) {
       });
     }
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -808,7 +844,7 @@ export function createEvaluationRouter(db: DatabaseSync) {
       metadata: { automatedStatus, decision, isOverride, overrideReason },
     });
 
-    writeOutboxEvent(db, {
+    await writeOutboxEvent(db, {
       eventName: 'decision.finalized',
       organizationId: ctx.organizationId,
       correlationId: req.correlationId || 'cor_unknown',
@@ -817,7 +853,7 @@ export function createEvaluationRouter(db: DatabaseSync) {
     });
 
     return sendOk(res, req, svc, {
-      decisionRecord: db.prepare('SELECT * FROM eval_hiring_decisions WHERE interview_id = ?').get(interview.id),
+      decisionRecord: await db.get('SELECT * FROM eval_hiring_decisions WHERE interview_id = ?', interview.id),
     });
   });
 

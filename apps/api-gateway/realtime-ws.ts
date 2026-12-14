@@ -1,8 +1,8 @@
 import type { Server as HttpServer } from 'node:http';
-import type { DatabaseSync } from 'node:sqlite';
 import { WebSocket, WebSocketServer } from 'ws';
+import type { AppDatabase } from '../../database/runtime-db.ts';
 import { buildAuthContext, SESSION_COOKIE_NAME } from '../../services/identity-service/index.ts';
-import { RoleCode } from '../../packages/shared-types/index.ts';
+import { RoleCode, type AuthenticatedContext } from '../../packages/shared-types/index.ts';
 
 interface ConnectedPeer {
   ws: WebSocket;
@@ -31,22 +31,22 @@ function parseCookieHeader(cookieHeader: string | undefined): Record<string, str
   return out;
 }
 
-function isCandidateAdmitted(db: DatabaseSync, interviewId: string, userId: string): boolean {
-  const row = db
-    .prepare(
-      `SELECT p.admission_status, r.waiting_room_enabled
-       FROM mtg_rooms r
-       LEFT JOIN mtg_participants p ON p.room_id = r.id AND p.participant_identity = ?
-       WHERE r.interview_id = ?`,
-    )
-    .get(userId, interviewId) as { admission_status: string | null; waiting_room_enabled: number } | undefined;
+async function isCandidateAdmitted(db: AppDatabase, interviewId: string, userId: string): Promise<boolean> {
+  const row = await db.get<{ admission_status: string | null; waiting_room_enabled: number }>(
+    `SELECT p.admission_status, r.waiting_room_enabled
+     FROM mtg_rooms r
+     LEFT JOIN mtg_participants p ON p.room_id = r.id AND p.participant_identity = ?
+     WHERE r.interview_id = ?`,
+    userId,
+    interviewId,
+  );
 
   if (!row) return false;
   if (!row.waiting_room_enabled) return true;
   return row.admission_status === 'admitted';
 }
 
-export function attachRealtimeWebSocketServer(httpServer: HttpServer, db: DatabaseSync) {
+export function attachRealtimeWebSocketServer(httpServer: HttpServer, db: AppDatabase) {
   const wss = new WebSocketServer({ noServer: true });
   const rooms = new Map<string, Map<string, ConnectedPeer>>();
 
@@ -85,49 +85,51 @@ export function attachRealtimeWebSocketServer(httpServer: HttpServer, db: Databa
     }
   }
 
-  httpServer.on('upgrade', (request, socket, head) => {
-    const url = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
-    if (url.pathname !== '/ws/interview') {
-      return; // Let Vite HMR or other handlers ignore/handle
-    }
+  httpServer.on('upgrade', async (request, socket, head) => {
+    try {
+      const url = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+      if (url.pathname !== '/ws/interview') {
+        return; // Let Vite HMR or other handlers ignore/handle
+      }
 
-    const cookies = parseCookieHeader(request.headers.cookie);
-    const token = url.searchParams.get('token') || cookies[SESSION_COOKIE_NAME] || '';
-    const interviewId = url.searchParams.get('interviewId') || '';
+      const cookies = parseCookieHeader(request.headers.cookie);
+      const token = url.searchParams.get('token') || cookies[SESSION_COOKIE_NAME] || '';
+      const interviewId = url.searchParams.get('interviewId') || '';
 
-    const auth = buildAuthContext(db, token);
-    if (!auth || !interviewId) {
-      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-      socket.destroy();
-      return;
-    }
+      const auth = await buildAuthContext(db, token);
+      if (!auth || !interviewId) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
 
-    const interview = db
-      .prepare('SELECT id, organization_id, candidate_id FROM int_interviews WHERE id = ? AND organization_id = ?')
-      .get(interviewId, auth.organizationId) as
-      | { id: string; organization_id: string; candidate_id: string }
-      | undefined;
+      const interview = await db.get<{ id: string; organization_id: string; candidate_id: string }>(
+        'SELECT id, organization_id, candidate_id FROM int_interviews WHERE id = ? AND organization_id = ?',
+        interviewId,
+        auth.organizationId,
+      );
 
-    if (!interview) {
-      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-      socket.destroy();
-      return;
-    }
-
-    if (auth.roleCode === RoleCode.CANDIDATE) {
-      const cand = db.prepare('SELECT email FROM cand_candidates WHERE id = ?').get(interview.candidate_id) as
-        | { email: string }
-        | undefined;
-      if (!cand || cand.email !== auth.email) {
+      if (!interview) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         socket.destroy();
         return;
       }
-    }
 
-    wss.handleUpgrade(request, socket, head, (ws) => {
-      wss.emit('connection', ws, request, { auth, interviewId });
-    });
+      if (auth.roleCode === RoleCode.CANDIDATE) {
+        const cand = await db.get<{ email: string }>('SELECT email FROM cand_candidates WHERE id = ?', interview.candidate_id);
+        if (!cand || cand.email !== auth.email) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      }
+
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request, { auth, interviewId });
+      });
+    } catch {
+      socket.destroy();
+    }
   });
 
   wss.on(
@@ -135,7 +137,7 @@ export function attachRealtimeWebSocketServer(httpServer: HttpServer, db: Databa
     (
       ws: WebSocket,
       _req: unknown,
-      ctx: { auth: NonNullable<ReturnType<typeof buildAuthContext>>; interviewId: string },
+      ctx: { auth: AuthenticatedContext; interviewId: string },
     ) => {
       const { auth, interviewId } = ctx;
       const roomKey = `${auth.organizationId}:${interviewId}`;
@@ -160,12 +162,12 @@ export function attachRealtimeWebSocketServer(httpServer: HttpServer, db: Databa
       // Sync current active call peers to newly connected socket (without adding them to active call yet)
       broadcastPresence(roomKey);
 
-      ws.on('message', (raw) => {
+      ws.on('message', async (raw) => {
         try {
           const msg = JSON.parse(raw.toString()) as { type: string; toUserId?: string; payload?: Record<string, unknown> };
 
           if (msg.type === 'call:join') {
-            if (peer.roleCode === RoleCode.CANDIDATE && !isCandidateAdmitted(db, interviewId, peer.userId)) {
+            if (peer.roleCode === RoleCode.CANDIDATE && !(await isCandidateAdmitted(db, interviewId, peer.userId))) {
               if (ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({ type: 'call:denied', payload: { reason: 'Waiting for interviewer admission' } }));
               }

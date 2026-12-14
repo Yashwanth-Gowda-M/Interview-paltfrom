@@ -1,14 +1,184 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import pg from 'pg';
 import { getRuntimeConfig } from '../packages/configuration/index.ts';
 
-let singletonDb: DatabaseSync | null = null;
+// Ensure PostgreSQL BIGINT (COUNT(*), OID 20) and NUMERIC (OID 1700) parse as JS numbers instead of strings
+pg.types.setTypeParser(20, (val: string) => Number(val));
+pg.types.setTypeParser(1700, (val: string) => Number(val));
 
-export function initializeDatabaseSchema(db: DatabaseSync): void {
-  db.exec(`
+export interface AppDatabase {
+  dialect: 'sqlite' | 'postgres';
+  get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | undefined>;
+  all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]>;
+  run(sql: string, ...params: unknown[]): Promise<{ changes: number }>;
+  exec(sql: string): Promise<void>;
+  transaction<T>(fn: (tx: AppDatabase) => Promise<T>): Promise<T>;
+}
+
+/**
+ * Translates SQLite-flavored SQL used in this codebase to PostgreSQL-compatible SQL:
+ * - Positional `?` placeholders outside `'...'` literals -> `$1, $2, ...`
+ * - `INSERT OR IGNORE INTO ...` -> `INSERT INTO ... ON CONFLICT DO NOTHING`
+ * - `GROUP_CONCAT(col)` -> `STRING_AGG(col, ',')`
+ * - Standalone `LIKE` outside `'...'` literals -> `ILIKE`
+ */
+export function translateSqlToPostgres(sql: string): string {
+  let out = '';
+  let paramIdx = 1;
+  let inSingleQuote = false;
+
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i];
+    if (ch === "'") {
+      out += ch;
+      if (inSingleQuote && sql[i + 1] === "'") {
+        out += "'";
+        i += 1;
+      } else {
+        inSingleQuote = !inSingleQuote;
+      }
+      continue;
+    }
+
+    if (!inSingleQuote && ch === '?') {
+      out += `$${paramIdx}`;
+      paramIdx += 1;
+      continue;
+    }
+
+    if (!inSingleQuote && sql.slice(i, i + 4).toUpperCase() === 'LIKE') {
+      const prev = i > 0 ? sql[i - 1] : ' ';
+      const next = i + 4 < sql.length ? sql[i + 4] : ' ';
+      if (!/[A-Za-z0-9_]/.test(prev) && !/[A-Za-z0-9_]/.test(next)) {
+        out += 'ILIKE';
+        i += 3;
+        continue;
+      }
+    }
+
+    out += ch;
+  }
+
+  out = out.replace(/\bGROUP_CONCAT\s*\(([^)]+)\)/gi, "STRING_AGG($1, ',')");
+
+  if (/\bINSERT\s+OR\s+IGNORE\s+INTO\b/i.test(out)) {
+    out = out.replace(/\bINSERT\s+OR\s+IGNORE\s+INTO\b/gi, 'INSERT INTO');
+    if (!/\bON\s+CONFLICT\b/i.test(out)) {
+      const trimmed = out.trimEnd();
+      if (trimmed.endsWith(';')) {
+        out = `${trimmed.slice(0, -1)} ON CONFLICT DO NOTHING;`;
+      } else {
+        out = `${trimmed} ON CONFLICT DO NOTHING`;
+      }
+    }
+  }
+
+  return out;
+}
+
+class SqliteDatabase implements AppDatabase {
+  public readonly dialect = 'sqlite' as const;
+  private readonly raw: DatabaseSync;
+  private txChain: Promise<unknown> = Promise.resolve();
+
+  constructor(raw: DatabaseSync) {
+    this.raw = raw;
+  }
+
+  async get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | undefined> {
+    return this.raw.prepare(sql).get(...(params as SQLInputValue[])) as T | undefined;
+  }
+
+  async all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]> {
+    return this.raw.prepare(sql).all(...(params as SQLInputValue[])) as T[];
+  }
+
+  async run(sql: string, ...params: unknown[]): Promise<{ changes: number }> {
+    const res = this.raw.prepare(sql).run(...(params as SQLInputValue[]));
+    return { changes: Number(res.changes ?? 0) };
+  }
+
+  async exec(sql: string): Promise<void> {
+    this.raw.exec(sql);
+  }
+
+  async transaction<T>(fn: (tx: AppDatabase) => Promise<T>): Promise<T> {
+    const runTx = async (): Promise<T> => {
+      this.raw.exec('BEGIN');
+      try {
+        const result = await fn(this);
+        this.raw.exec('COMMIT');
+        return result;
+      } catch (err) {
+        try {
+          this.raw.exec('ROLLBACK');
+        } catch {
+          // Ignore rollback failure if connection closed
+        }
+        throw err;
+      }
+    };
+    const next = this.txChain.then(runTx, runTx);
+    this.txChain = next.catch(() => undefined);
+    return next;
+  }
+}
+
+class PgClientDatabase implements AppDatabase {
+  public readonly dialect = 'postgres' as const;
+  private readonly queryable: pg.Pool | pg.PoolClient;
+  private readonly poolForTx?: pg.Pool;
+
+  constructor(queryable: pg.Pool | pg.PoolClient, poolForTx?: pg.Pool) {
+    this.queryable = queryable;
+    this.poolForTx = poolForTx;
+  }
+
+  async get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | undefined> {
+    const res = await this.queryable.query(translateSqlToPostgres(sql), params);
+    return (res.rows[0] as T | undefined) ?? undefined;
+  }
+
+  async all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]> {
+    const res = await this.queryable.query(translateSqlToPostgres(sql), params);
+    return res.rows as T[];
+  }
+
+  async run(sql: string, ...params: unknown[]): Promise<{ changes: number }> {
+    const res = await this.queryable.query(translateSqlToPostgres(sql), params);
+    return { changes: Number(res.rowCount ?? 0) };
+  }
+
+  async exec(sql: string): Promise<void> {
+    await this.queryable.query(sql);
+  }
+
+  async transaction<T>(fn: (tx: AppDatabase) => Promise<T>): Promise<T> {
+    if (!this.poolForTx) {
+      return fn(this);
+    }
+    const client = await this.poolForTx.connect();
+    try {
+      await client.query('BEGIN');
+      const txDb = new PgClientDatabase(client);
+      const result = await fn(txDb);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+}
+
+const SCHEMA_SQL = `
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
+
 
     -- 1. IDENTITY SCHEMA
     CREATE TABLE IF NOT EXISTS identity_users (
@@ -837,24 +1007,79 @@ export function initializeDatabaseSchema(db: DatabaseSync): void {
       error_message TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
-  `);
+`;
+
+let singletonDbPromise: Promise<AppDatabase> | null = null;
+
+export function adaptSchemaForPostgres(sqliteSchema: string): string {
+  return sqliteSchema
+    .replace(/^\s*PRAGMA\s+[^;]+;\s*$/gim, '')
+    .replace(/\bREAL\b/g, 'DOUBLE PRECISION');
 }
 
-export function getDatabase(customPath?: string): DatabaseSync {
+export async function initializeDatabaseSchema(db: AppDatabase): Promise<void> {
+  if (db.dialect === 'postgres') {
+    await db.exec(adaptSchemaForPostgres(SCHEMA_SQL));
+  } else {
+    await db.exec(SCHEMA_SQL);
+  }
+}
+
+function buildPgPool(databaseUrl: string): pg.Pool {
+  let cleanUrl = databaseUrl.trim();
+  let isLocal = false;
+  try {
+    const parsed = new URL(cleanUrl);
+    const host = parsed.hostname.toLowerCase();
+    isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+    parsed.searchParams.delete('sslmode');
+    cleanUrl = parsed.toString();
+  } catch {
+    // Keep original connection string if URL parsing fails
+  }
+
+  return new pg.Pool({
+    connectionString: cleanUrl,
+    max: process.env.VERCEL ? 5 : 10,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 10_000,
+    ssl: isLocal ? false : { rejectUnauthorized: false },
+  });
+}
+
+export async function getDatabase(customPath?: string): Promise<AppDatabase> {
   if (customPath) {
     if (customPath !== ':memory:') {
       fs.mkdirSync(path.dirname(customPath), { recursive: true });
     }
-    const db = new DatabaseSync(customPath);
-    initializeDatabaseSchema(db);
+    const raw = new DatabaseSync(customPath);
+    const db = new SqliteDatabase(raw);
+    await initializeDatabaseSchema(db);
     return db;
   }
 
-  if (!singletonDb) {
-    const dbPath = path.resolve(getRuntimeConfig().sqliteDbPath);
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-    singletonDb = new DatabaseSync(dbPath);
-    initializeDatabaseSchema(singletonDb);
+  if (!singletonDbPromise) {
+    singletonDbPromise = (async () => {
+      const cfg = getRuntimeConfig();
+      if (cfg.databaseUrl) {
+        const pool = buildPgPool(cfg.databaseUrl);
+        const pgDb = new PgClientDatabase(pool, pool);
+        await pgDb.get('SELECT 1 AS ok');
+        await initializeDatabaseSchema(pgDb);
+        return pgDb;
+      }
+
+      const dbPath = path.resolve(cfg.sqliteDbPath);
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+      const raw = new DatabaseSync(dbPath);
+      const sqliteDb = new SqliteDatabase(raw);
+      await initializeDatabaseSchema(sqliteDb);
+      return sqliteDb;
+    })().catch((err) => {
+      singletonDbPromise = null;
+      throw err;
+    });
   }
-  return singletonDb;
+
+  return singletonDbPromise;
 }

@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { getDatabase } from '../database/runtime-db.ts';
+import { adaptSchemaForPostgres, getDatabase, translateSqlToPostgres, type AppDatabase } from '../database/runtime-db.ts';
 import { ensureSystemRbacInitialized } from '../database/bootstrap.ts';
 import { seedEnterpriseDatabase } from '../database/seed.ts';
 import { createApiGateway } from '../apps/api-gateway/index.ts';
@@ -58,8 +58,8 @@ async function loginWithOtp(email: string): Promise<string> {
 describe('TalentGrid Platform Unit, Security, RBAC, Criteria & E2E Suite', () => {
   beforeAll(async () => {
     dbFile = path.join(os.tmpdir(), `talentgrid-test-${Date.now()}.sqlite`);
-    const db = getDatabase(dbFile);
-    seedEnterpriseDatabase(db);
+    const db = await getDatabase(dbFile);
+    await seedEnterpriseDatabase(db);
 
     const httpServer = http.createServer();
     const { broadcastToRoom } = attachRealtimeWebSocketServer(httpServer, db);
@@ -472,7 +472,7 @@ describe('TalentGrid Clean-Boot Workspace Bootstrap & Full CRUD Lifecycle', () =
   let cleanBaseUrl = '';
   let cleanServer: Server;
   let cleanDbFile = '';
-  let cleanDb: ReturnType<typeof getDatabase>;
+  let cleanDb: AppDatabase;
 
   async function cleanReq<T = Record<string, unknown>>(
     urlPath: string,
@@ -492,8 +492,8 @@ describe('TalentGrid Clean-Boot Workspace Bootstrap & Full CRUD Lifecycle', () =
 
   beforeAll(async () => {
     cleanDbFile = path.join(os.tmpdir(), `talentgrid-clean-${Date.now()}.sqlite`);
-    cleanDb = getDatabase(cleanDbFile);
-    ensureSystemRbacInitialized(cleanDb);
+    cleanDb = await getDatabase(cleanDbFile);
+    await ensureSystemRbacInitialized(cleanDb);
 
     const httpServer = http.createServer();
     const { broadcastToRoom } = attachRealtimeWebSocketServer(httpServer, cleanDb);
@@ -516,8 +516,8 @@ describe('TalentGrid Clean-Boot Workspace Bootstrap & Full CRUD Lifecycle', () =
   });
 
   it('8. Boots with zero seeded organizations/users and supports single-use workspace bootstrap', async () => {
-    const orgCount = (cleanDb.prepare('SELECT COUNT(*) as cnt FROM org_organizations').get() as { cnt: number }).cnt;
-    const userCount = (cleanDb.prepare('SELECT COUNT(*) as cnt FROM identity_users').get() as { cnt: number }).cnt;
+    const orgCount = (await cleanDb.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM org_organizations'))!.cnt;
+    const userCount = (await cleanDb.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM identity_users'))!.cnt;
     expect(orgCount).toBe(0);
     expect(userCount).toBe(0);
 
@@ -1099,5 +1099,43 @@ describe('TalentGrid Clean-Boot Workspace Bootstrap & Full CRUD Lifecycle', () =
 
     adminWs.close();
     candWs.close();
+  });
+
+  it('12. Translates SQLite queries/schema for PostgreSQL and reports DB connectivity in /api/v1/health', async () => {
+    const translatedSelect = translateSqlToPostgres(
+      "SELECT * FROM qb_questions WHERE organization_id = ? AND title LIKE ? AND note != 'What is 2+2?'",
+    );
+    expect(translatedSelect).toBe(
+      "SELECT * FROM qb_questions WHERE organization_id = $1 AND title ILIKE $2 AND note != 'What is 2+2?'",
+    );
+
+    const translatedIgnore = translateSqlToPostgres(
+      'INSERT OR IGNORE INTO authz_permissions (code, category, description) VALUES (?, ?, ?)',
+    );
+    expect(translatedIgnore).toBe(
+      'INSERT INTO authz_permissions (code, category, description) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+    );
+
+    const translatedGroupConcat = translateSqlToPostgres(
+      'SELECT GROUP_CONCAT(permission_code) as perms FROM authz_role_permissions WHERE role_id = ?',
+    );
+    expect(translatedGroupConcat).toBe(
+      "SELECT STRING_AGG(permission_code, ',') as perms FROM authz_role_permissions WHERE role_id = $1",
+    );
+
+    const adaptedSchema = adaptSchemaForPostgres(
+      'PRAGMA journal_mode = WAL;\nPRAGMA foreign_keys = ON;\nCREATE TABLE t (score REAL NOT NULL);',
+    );
+    expect(adaptedSchema).not.toContain('PRAGMA');
+    expect(adaptedSchema).toContain('DOUBLE PRECISION');
+
+    const health = await cleanReq<{
+      gateway: string;
+      database: { dialect: string; connected: boolean; persistence: string; postgresConfigured: boolean };
+    }>('/api/v1/health');
+    expect(health.status).toBe(200);
+    expect(health.data.gateway).toBe('healthy');
+    expect(health.data.database.connected).toBe(true);
+    expect(health.data.database.dialect).toBe('sqlite');
   });
 });

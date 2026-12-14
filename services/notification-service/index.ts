@@ -1,12 +1,18 @@
 import crypto from 'node:crypto';
-import express from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { AppDatabase } from '../../database/runtime-db.ts';
 import { getRuntimeConfig } from '../../packages/configuration/index.ts';
-import { appendAuditLog, sendError, sendOk, writeOutboxEvent, type GatewayRequest } from '../../packages/api-client/service-kit.ts';
+import {
+  appendAuditLog,
+  createServiceRouter,
+  sendError,
+  sendOk,
+  writeOutboxEvent,
+  type GatewayRequest,
+} from '../../packages/api-client/service-kit.ts';
 import { hasPermission } from '../../packages/security/index.ts';
 
 export async function dispatchTransactionalEmail(
-  db: DatabaseSync,
+  db: AppDatabase,
   params: {
     organizationId: string;
     recipientUserId?: string;
@@ -20,9 +26,10 @@ export async function dispatchTransactionalEmail(
 ): Promise<{ notificationId: string; status: string; provider: string; previewDelivered: boolean }> {
   const cfg = getRuntimeConfig();
   const idempotencyKey = params.idempotencyKey || `${params.eventType}:${params.recipientEmail}:${crypto.randomUUID()}`;
-  const existing = db.prepare('SELECT id, status, provider FROM notif_notifications WHERE idempotency_key = ?').get(idempotencyKey) as
-    | { id: string; status: string; provider: string }
-    | undefined;
+  const existing = await db.get<{ id: string; status: string; provider: string }>(
+    'SELECT id, status, provider FROM notif_notifications WHERE idempotency_key = ?',
+    idempotencyKey,
+  );
   if (existing) {
     return { notificationId: existing.id, status: existing.status, provider: existing.provider, previewDelivered: !cfg.resendApiKey };
   }
@@ -30,7 +37,7 @@ export async function dispatchTransactionalEmail(
   const notificationId = `ntf_${crypto.randomUUID()}`;
   const now = new Date().toISOString();
   let status = 'queued';
-  let provider = cfg.resendApiKey ? 'resend' : 'preview-sandbox';
+  const provider = cfg.resendApiKey ? 'resend' : 'preview-sandbox';
   let providerMessageId = '';
   let responsePayload = '';
 
@@ -73,12 +80,11 @@ export async function dispatchTransactionalEmail(
     ? 'One-time authentication code dispatched securely.'
     : params.bodyText.slice(0, 500);
 
-  db.prepare(`
-    INSERT INTO notif_notifications (
+  await db.run(
+    `INSERT INTO notif_notifications (
       id, organization_id, recipient_user_id, recipient_email, event_type,
       subject, body_preview, status, provider, provider_message_id, idempotency_key, is_read, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-  `).run(
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
     notificationId,
     params.organizationId,
     params.recipientUserId || null,
@@ -93,12 +99,17 @@ export async function dispatchTransactionalEmail(
     now,
   );
 
-  db.prepare(`
-    INSERT INTO notif_delivery_logs (id, notification_id, attempt_number, status, response_payload, created_at)
-    VALUES (?, ?, 1, ?, ?, ?)
-  `).run(`ndl_${crypto.randomUUID()}`, notificationId, status, responsePayload, now);
+  await db.run(
+    `INSERT INTO notif_delivery_logs (id, notification_id, attempt_number, status, response_payload, created_at)
+     VALUES (?, ?, 1, ?, ?, ?)`,
+    `ndl_${crypto.randomUUID()}`,
+    notificationId,
+    status,
+    responsePayload,
+    now,
+  );
 
-  writeOutboxEvent(db, {
+  await writeOutboxEvent(db, {
     eventName: 'notification.dispatched',
     organizationId: params.organizationId,
     correlationId: params.correlationId,
@@ -109,8 +120,8 @@ export async function dispatchTransactionalEmail(
   return { notificationId, status, provider, previewDelivered: !cfg.resendApiKey };
 }
 
-export function createNotificationRouter(db: DatabaseSync) {
-  const router = express.Router();
+export function createNotificationRouter(db: AppDatabase) {
+  const router = createServiceRouter();
   const svc = 'notification-service';
 
   router.get('/health', (_req, res) => {
@@ -122,24 +133,22 @@ export function createNotificationRouter(db: DatabaseSync) {
     });
   });
 
-  router.get('/', (req: GatewayRequest, res) => {
+  router.get('/', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
-    const notifications = db
-      .prepare(
-        `SELECT * FROM notif_notifications
-         WHERE organization_id = ? AND (recipient_user_id = ? OR recipient_email = ? OR ? = 1)
-         ORDER BY created_at DESC LIMIT 60`,
-      )
-      .all(
-        ctx.organizationId,
-        ctx.userId,
-        ctx.email,
-        hasPermission(ctx.permissions, 'notification:send') ? 1 : 0,
-      );
+    const notifications = await db.all(
+      `SELECT * FROM notif_notifications
+       WHERE organization_id = ? AND (recipient_user_id = ? OR recipient_email = ? OR ? = 1)
+       ORDER BY created_at DESC LIMIT 60`,
+      ctx.organizationId,
+      ctx.userId,
+      ctx.email,
+      hasPermission(ctx.permissions, 'notification:send') ? 1 : 0,
+    );
 
-    const templates = db
-      .prepare('SELECT * FROM notif_templates WHERE organization_id = ? ORDER BY event_type ASC')
-      .all(ctx.organizationId);
+    const templates = await db.all(
+      'SELECT * FROM notif_templates WHERE organization_id = ? ORDER BY event_type ASC',
+      ctx.organizationId,
+    );
 
     return sendOk(res, req, svc, {
       notifications,
@@ -148,16 +157,17 @@ export function createNotificationRouter(db: DatabaseSync) {
     });
   });
 
-  router.patch('/:id/read', (req: GatewayRequest, res) => {
+  router.patch('/:id/read', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
-    db.prepare('UPDATE notif_notifications SET is_read = 1 WHERE id = ? AND organization_id = ?').run(
+    await db.run(
+      'UPDATE notif_notifications SET is_read = 1 WHERE id = ? AND organization_id = ?',
       req.params.id,
       ctx.organizationId,
     );
     return sendOk(res, req, svc, { id: req.params.id, isRead: true });
   });
 
-  router.put('/templates/:eventType', (req: GatewayRequest, res) => {
+  router.put('/templates/:eventType', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'org:write') && !hasPermission(ctx.permissions, 'notification:send')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Insufficient permission to update templates');
@@ -167,16 +177,22 @@ export function createNotificationRouter(db: DatabaseSync) {
       return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'subjectTemplate and bodyTemplate are required');
     }
     const now = new Date().toISOString();
-    db.prepare(`
-      INSERT INTO notif_templates (id, organization_id, event_type, subject_template, body_template, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(organization_id, event_type) DO UPDATE SET
-        subject_template = excluded.subject_template,
-        body_template = excluded.body_template,
-        updated_at = excluded.updated_at
-    `).run(`ntpl_${crypto.randomUUID()}`, ctx.organizationId, req.params.eventType, subjectTemplate, bodyTemplate, now);
+    await db.run(
+      `INSERT INTO notif_templates (id, organization_id, event_type, subject_template, body_template, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(organization_id, event_type) DO UPDATE SET
+         subject_template = excluded.subject_template,
+         body_template = excluded.body_template,
+         updated_at = excluded.updated_at`,
+      `ntpl_${crypto.randomUUID()}`,
+      ctx.organizationId,
+      req.params.eventType,
+      subjectTemplate,
+      bodyTemplate,
+      now,
+    );
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,

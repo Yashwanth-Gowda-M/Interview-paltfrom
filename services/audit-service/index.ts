@@ -1,17 +1,16 @@
-import express from 'express';
-import type { DatabaseSync } from 'node:sqlite';
-import { sendOk, sendError, type GatewayRequest } from '../../packages/api-client/service-kit.ts';
+import type { AppDatabase } from '../../database/runtime-db.ts';
+import { createServiceRouter, sendOk, sendError, type GatewayRequest } from '../../packages/api-client/service-kit.ts';
 import { hasPermission } from '../../packages/security/index.ts';
 
-export function createAuditRouter(db: DatabaseSync) {
-  const router = express.Router();
+export function createAuditRouter(db: AppDatabase) {
+  const router = createServiceRouter();
   const svc = 'audit-service';
 
   router.get('/health', (_req, res) => {
     res.json({ service: svc, status: 'healthy', schema: 'audit' });
   });
 
-  router.get('/', (req: GatewayRequest, res) => {
+  router.get('/', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'audit:read')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing audit:read permission');
@@ -38,20 +37,25 @@ export function createAuditRouter(db: DatabaseSync) {
     }
 
     const where = conditions.join(' AND ');
-    const countRow = db.prepare(`SELECT COUNT(*) as total FROM audit_logs WHERE ${where}`).get(...params) as { total: number };
-    const rows = db
-      .prepare(`SELECT * FROM audit_logs WHERE ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
-      .all(...params, pageSize, (page - 1) * pageSize);
+    const countRow = await db.get<{ total: number }>(`SELECT COUNT(*) as total FROM audit_logs WHERE ${where}`, ...params);
+    const total = Number(countRow?.total ?? 0);
+    const rows = await db.all(
+      `SELECT * FROM audit_logs WHERE ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+      ...params,
+      pageSize,
+      (page - 1) * pageSize,
+    );
 
-    const securityEvents = db
-      .prepare('SELECT * FROM audit_security_events WHERE organization_id = ? OR organization_id IS NULL ORDER BY created_at DESC LIMIT 25')
-      .all(orgScope);
+    const securityEvents = await db.all(
+      'SELECT * FROM audit_security_events WHERE organization_id = ? OR organization_id IS NULL ORDER BY created_at DESC LIMIT 25',
+      orgScope,
+    );
 
     return sendOk(res, req, svc, { logs: rows, securityEvents }, {
       page,
       pageSize,
-      total: countRow.total,
-      totalPages: Math.max(1, Math.ceil(countRow.total / pageSize)),
+      total,
+      totalPages: Math.max(1, Math.ceil(total / pageSize)),
     });
   });
 

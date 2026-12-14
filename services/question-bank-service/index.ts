@@ -1,14 +1,13 @@
 import crypto from 'node:crypto';
-import express from 'express';
-import type { DatabaseSync } from 'node:sqlite';
 import * as XLSX from 'xlsx';
+import type { AppDatabase } from '../../database/runtime-db.ts';
 import {
   BulkImportQuestionsSchema,
   CreateQuestionCollectionSchema,
   CreateQuestionSchema,
   UpdateQuestionSchema,
 } from '../../packages/validation/index.ts';
-import { appendAuditLog, sendError, sendOk, type GatewayRequest } from '../../packages/api-client/service-kit.ts';
+import { appendAuditLog, createServiceRouter, sendError, sendOk, type GatewayRequest } from '../../packages/api-client/service-kit.ts';
 import { hasPermission } from '../../packages/security/index.ts';
 import { QuestionStatus } from '../../packages/shared-types/index.ts';
 
@@ -19,8 +18,8 @@ function computeQuestionHash(title: string, domain: string, jobRole: string): st
     .digest('hex');
 }
 
-export function createQuestionBankRouter(db: DatabaseSync) {
-  const router = express.Router();
+export function createQuestionBankRouter(db: AppDatabase) {
+  const router = createServiceRouter();
   const svc = 'question-bank-service';
 
   router.get('/health', (_req, res) => {
@@ -28,7 +27,7 @@ export function createQuestionBankRouter(db: DatabaseSync) {
   });
 
   // Distinct taxonomy facets for cascading multi-level filters
-  router.get('/facets', (req: GatewayRequest, res) => {
+  router.get('/facets', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'question:read')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing question:read permission');
@@ -39,39 +38,33 @@ export function createQuestionBankRouter(db: DatabaseSync) {
     const module = typeof req.query.module === 'string' ? req.query.module : '';
     const topic = typeof req.query.topic === 'string' ? req.query.topic : '';
 
-    const getDistinct = (col: string, extraWhere = '', params: string[] = []) => {
-      const rows = db
-        .prepare(
-          `SELECT DISTINCT ${col} as val FROM qb_questions WHERE organization_id = ? AND deleted_at IS NULL ${extraWhere} ORDER BY ${col} ASC`,
-        )
-        .all(ctx.organizationId, ...params) as Array<{ val: string }>;
+    const getDistinct = async (col: string, extraWhere = '', params: string[] = []) => {
+      const rows = await db.all<{ val: string }>(
+        `SELECT DISTINCT ${col} as val FROM qb_questions WHERE organization_id = ? AND deleted_at IS NULL ${extraWhere} ORDER BY ${col} ASC`,
+        ctx.organizationId,
+        ...params,
+      );
       return rows.map((r) => r.val).filter(Boolean);
     };
 
-    const domains = getDistinct('domain');
-    const jobRoles = getDistinct('job_role', domain ? 'AND domain = ?' : '', domain ? [domain] : []);
-    const modules = getDistinct(
-      'module',
-      `${domain ? 'AND domain = ?' : ''} ${jobRole ? 'AND job_role = ?' : ''}`,
-      [...(domain ? [domain] : []), ...(jobRole ? [jobRole] : [])],
-    );
-    const topics = getDistinct(
-      'topic',
-      `${module ? 'AND module = ?' : ''}`,
-      module ? [module] : [],
-    );
-    const subtopics = getDistinct(
-      'subtopic',
-      `${topic ? 'AND topic = ?' : ''}`,
-      topic ? [topic] : [],
-    );
-    const technologies = getDistinct('technology_version');
+    const [domains, jobRoles, modules, topics, subtopics, technologies] = await Promise.all([
+      getDistinct('domain'),
+      getDistinct('job_role', domain ? 'AND domain = ?' : '', domain ? [domain] : []),
+      getDistinct(
+        'module',
+        `${domain ? 'AND domain = ?' : ''} ${jobRole ? 'AND job_role = ?' : ''}`,
+        [...(domain ? [domain] : []), ...(jobRole ? [jobRole] : [])],
+      ),
+      getDistinct('topic', `${module ? 'AND module = ?' : ''}`, module ? [module] : []),
+      getDistinct('subtopic', `${topic ? 'AND topic = ?' : ''}`, topic ? [topic] : []),
+      getDistinct('technology_version'),
+    ]);
 
     return sendOk(res, req, svc, { domains, jobRoles, modules, topics, subtopics, technologies });
   });
 
   // Server-side paginated & indexed multi-level search
-  router.get('/', (req: GatewayRequest, res) => {
+  router.get('/', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'question:read')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing question:read permission');
@@ -122,27 +115,30 @@ export function createQuestionBankRouter(db: DatabaseSync) {
     }
 
     const where = conds.join(' AND ');
-    const countRow = db.prepare(`SELECT COUNT(*) as total FROM qb_questions q WHERE ${where}`).get(...params) as { total: number };
-    const questions = db
-      .prepare(
-        `SELECT q.*,
-                EXISTS(SELECT 1 FROM qb_question_favorites f WHERE f.question_id = q.id AND f.user_id = ?) as is_favorite
-         FROM qb_questions q
-         WHERE ${where}
-         ORDER BY q.updated_at DESC
-         LIMIT ? OFFSET ?`,
-      )
-      .all(ctx.userId, ...params, pageSize, (page - 1) * pageSize);
+    const countRow = await db.get<{ total: number }>(`SELECT COUNT(*) as total FROM qb_questions q WHERE ${where}`, ...params);
+    const total = Number(countRow?.total ?? 0);
+    const questions = await db.all(
+      `SELECT q.*,
+              EXISTS(SELECT 1 FROM qb_question_favorites f WHERE f.question_id = q.id AND f.user_id = ?) as is_favorite
+       FROM qb_questions q
+       WHERE ${where}
+       ORDER BY q.updated_at DESC
+       LIMIT ? OFFSET ?`,
+      ctx.userId,
+      ...params,
+      pageSize,
+      (page - 1) * pageSize,
+    );
 
     return sendOk(res, req, svc, { questions }, {
       page,
       pageSize,
-      total: countRow.total,
-      totalPages: Math.max(1, Math.ceil(countRow.total / pageSize)),
+      total,
+      totalPages: Math.max(1, Math.ceil(total / pageSize)),
     });
   });
 
-  router.post('/', (req: GatewayRequest, res) => {
+  router.post('/', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'question:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing question:write permission');
@@ -155,9 +151,11 @@ export function createQuestionBankRouter(db: DatabaseSync) {
 
     const d = parsed.data;
     const hash = computeQuestionHash(d.title, d.domain, d.jobRole);
-    const dup = db
-      .prepare('SELECT id, question_code FROM qb_questions WHERE organization_id = ? AND content_hash = ? AND deleted_at IS NULL')
-      .get(ctx.organizationId, hash) as { id: string; question_code: string } | undefined;
+    const dup = await db.get<{ id: string; question_code: string }>(
+      'SELECT id, question_code FROM qb_questions WHERE organization_id = ? AND content_hash = ? AND deleted_at IS NULL',
+      ctx.organizationId,
+      hash,
+    );
 
     if (dup) {
       return sendError(res, req, svc, 409, 'DUPLICATE_QUESTION', `Duplicate question detected (${dup.question_code}).`);
@@ -167,15 +165,14 @@ export function createQuestionBankRouter(db: DatabaseSync) {
     const code = `QB-${d.module.slice(0, 3).toUpperCase()}-${crypto.randomInt(100, 999)}`;
     const now = new Date().toISOString();
 
-    db.prepare(`
-      INSERT INTO qb_questions (
+    await db.run(
+      `INSERT INTO qb_questions (
         id, organization_id, question_code, title, description, domain, job_role, module, topic, subtopic,
         technology, technology_version, difficulty, experience_level, question_type, expected_answer,
         alternative_answers_json, evaluation_rubric, max_marks, weightage, expected_duration_seconds, priority,
         tags_json, interview_frequency, is_mandatory, is_critical, code_snippet, code_language,
         created_by, approved_by, version, status, content_hash, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-    `).run(
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
       id,
       ctx.organizationId,
       code,
@@ -211,12 +208,18 @@ export function createQuestionBankRouter(db: DatabaseSync) {
       now,
     );
 
-    db.prepare(`
-      INSERT INTO qb_question_versions (id, organization_id, question_id, version, snapshot_json, changed_by, created_at)
-      VALUES (?, ?, ?, 1, ?, ?, ?)
-    `).run(`qv_${crypto.randomUUID().slice(0, 8)}`, ctx.organizationId, id, JSON.stringify(d), ctx.userId, now);
+    await db.run(
+      `INSERT INTO qb_question_versions (id, organization_id, question_id, version, snapshot_json, changed_by, created_at)
+       VALUES (?, ?, ?, 1, ?, ?, ?)`,
+      `qv_${crypto.randomUUID().slice(0, 8)}`,
+      ctx.organizationId,
+      id,
+      JSON.stringify(d),
+      ctx.userId,
+      now,
+    );
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -227,17 +230,19 @@ export function createQuestionBankRouter(db: DatabaseSync) {
       metadata: { questionCode: code, module: d.module },
     });
 
-    return sendOk(res, req, svc, { question: db.prepare('SELECT * FROM qb_questions WHERE id = ?').get(id) }, undefined, 201);
+    return sendOk(res, req, svc, { question: await db.get('SELECT * FROM qb_questions WHERE id = ?', id) }, undefined, 201);
   });
 
-  router.patch('/:id', (req: GatewayRequest, res) => {
+  router.patch('/:id', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'question:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing question:write permission');
     }
-    const existing = db
-      .prepare('SELECT * FROM qb_questions WHERE id = ? AND organization_id = ? AND deleted_at IS NULL')
-      .get(req.params.id, ctx.organizationId) as Record<string, unknown> | undefined;
+    const existing = await db.get<Record<string, unknown>>(
+      'SELECT * FROM qb_questions WHERE id = ? AND organization_id = ? AND deleted_at IS NULL',
+      req.params.id,
+      ctx.organizationId,
+    );
     if (!existing) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Question not found');
 
     const parsed = UpdateQuestionSchema.safeParse(req.body);
@@ -252,9 +257,12 @@ export function createQuestionBankRouter(db: DatabaseSync) {
     const nextHash = computeQuestionHash(nextTitle, nextDomain, nextJobRole);
 
     if (nextHash !== String(existing.content_hash)) {
-      const dup = db
-        .prepare('SELECT id, question_code FROM qb_questions WHERE organization_id = ? AND content_hash = ? AND id != ? AND deleted_at IS NULL')
-        .get(ctx.organizationId, nextHash, req.params.id) as { id: string; question_code: string } | undefined;
+      const dup = await db.get<{ id: string; question_code: string }>(
+        'SELECT id, question_code FROM qb_questions WHERE organization_id = ? AND content_hash = ? AND id != ? AND deleted_at IS NULL',
+        ctx.organizationId,
+        nextHash,
+        req.params.id,
+      );
       if (dup) {
         return sendError(res, req, svc, 409, 'DUPLICATE_QUESTION', `Duplicate question detected (${dup.question_code}).`);
       }
@@ -263,8 +271,8 @@ export function createQuestionBankRouter(db: DatabaseSync) {
     const nextVersion = Number(existing.version || 1) + 1;
     const now = new Date().toISOString();
 
-    db.prepare(`
-      UPDATE qb_questions SET
+    await db.run(
+      `UPDATE qb_questions SET
         title = COALESCE(?, title),
         description = COALESCE(?, description),
         domain = COALESCE(?, domain),
@@ -293,8 +301,7 @@ export function createQuestionBankRouter(db: DatabaseSync) {
         content_hash = ?,
         version = ?,
         updated_at = ?
-      WHERE id = ? AND organization_id = ?
-    `).run(
+       WHERE id = ? AND organization_id = ?`,
       d.title ?? null,
       d.description ?? null,
       d.domain ?? null,
@@ -327,13 +334,20 @@ export function createQuestionBankRouter(db: DatabaseSync) {
       ctx.organizationId,
     );
 
-    const updated = db.prepare('SELECT * FROM qb_questions WHERE id = ?').get(req.params.id);
-    db.prepare(`
-      INSERT INTO qb_question_versions (id, organization_id, question_id, version, snapshot_json, changed_by, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(`qv_${crypto.randomUUID().slice(0, 8)}`, ctx.organizationId, req.params.id, nextVersion, JSON.stringify(updated), ctx.userId, now);
+    const updated = await db.get('SELECT * FROM qb_questions WHERE id = ?', req.params.id);
+    await db.run(
+      `INSERT INTO qb_question_versions (id, organization_id, question_id, version, snapshot_json, changed_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `qv_${crypto.randomUUID().slice(0, 8)}`,
+      ctx.organizationId,
+      req.params.id,
+      nextVersion,
+      JSON.stringify(updated),
+      ctx.userId,
+      now,
+    );
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -347,26 +361,29 @@ export function createQuestionBankRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { question: updated });
   });
 
-  router.delete('/:id', (req: GatewayRequest, res) => {
+  router.delete('/:id', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'question:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing question:write permission');
     }
-    const existing = db
-      .prepare('SELECT id, question_code FROM qb_questions WHERE id = ? AND organization_id = ? AND deleted_at IS NULL')
-      .get(req.params.id, ctx.organizationId) as { id: string; question_code: string } | undefined;
+    const existing = await db.get<{ id: string; question_code: string }>(
+      'SELECT id, question_code FROM qb_questions WHERE id = ? AND organization_id = ? AND deleted_at IS NULL',
+      req.params.id,
+      ctx.organizationId,
+    );
     if (!existing) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Question not found');
 
     const now = new Date().toISOString();
-    db.prepare('UPDATE qb_questions SET deleted_at = ?, updated_at = ? WHERE id = ? AND organization_id = ?').run(
+    await db.run(
+      'UPDATE qb_questions SET deleted_at = ?, updated_at = ? WHERE id = ? AND organization_id = ?',
       now,
       now,
       req.params.id,
       ctx.organizationId,
     );
-    db.prepare('DELETE FROM qb_question_collection_items WHERE question_id = ?').run(req.params.id);
+    await db.run('DELETE FROM qb_question_collection_items WHERE question_id = ?', req.params.id);
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -380,16 +397,19 @@ export function createQuestionBankRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { deleted: true, id: req.params.id });
   });
 
-  router.post('/:id/favorite', (req: GatewayRequest, res) => {
+  router.post('/:id/favorite', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
-    const existing = db
-      .prepare('SELECT 1 FROM qb_question_favorites WHERE user_id = ? AND question_id = ?')
-      .get(ctx.userId, req.params.id);
+    const existing = await db.get(
+      'SELECT 1 FROM qb_question_favorites WHERE user_id = ? AND question_id = ?',
+      ctx.userId,
+      req.params.id,
+    );
     if (existing) {
-      db.prepare('DELETE FROM qb_question_favorites WHERE user_id = ? AND question_id = ?').run(ctx.userId, req.params.id);
+      await db.run('DELETE FROM qb_question_favorites WHERE user_id = ? AND question_id = ?', ctx.userId, req.params.id);
       return sendOk(res, req, svc, { favorite: false });
     } else {
-      db.prepare('INSERT INTO qb_question_favorites (user_id, question_id, created_at) VALUES (?, ?, ?)').run(
+      await db.run(
+        'INSERT INTO qb_question_favorites (user_id, question_id, created_at) VALUES (?, ?, ?)',
         ctx.userId,
         req.params.id,
         new Date().toISOString(),
@@ -398,7 +418,7 @@ export function createQuestionBankRouter(db: DatabaseSync) {
     }
   });
 
-  router.post('/bulk-import', (req: GatewayRequest, res) => {
+  router.post('/bulk-import', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'question:import')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing question:import permission');
@@ -415,32 +435,31 @@ export function createQuestionBankRouter(db: DatabaseSync) {
     let duplicates = 0;
     const errors: Array<{ row: number; message: string }> = [];
 
-    const checkDup = db.prepare('SELECT id FROM qb_questions WHERE organization_id = ? AND content_hash = ? AND deleted_at IS NULL');
-    const insQ = db.prepare(`
-      INSERT INTO qb_questions (
-        id, organization_id, question_code, title, description, domain, job_role, module, topic, subtopic,
-        technology, technology_version, difficulty, experience_level, question_type, expected_answer,
-        alternative_answers_json, evaluation_rubric, max_marks, weightage, expected_duration_seconds, priority,
-        tags_json, interview_frequency, is_mandatory, is_critical, code_snippet, code_language,
-        created_by, approved_by, version, status, content_hash, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-    `);
-
-    db.exec('BEGIN');
-    try {
-      rows.forEach((d, idx) => {
+    await db.transaction(async (tx) => {
+      for (const [idx, d] of rows.entries()) {
         const hash = computeQuestionHash(d.title, d.domain, d.jobRole);
-        const dup = checkDup.get(ctx.organizationId, hash);
+        const dup = await tx.get(
+          'SELECT id FROM qb_questions WHERE organization_id = ? AND content_hash = ? AND deleted_at IS NULL',
+          ctx.organizationId,
+          hash,
+        );
         if (dup) {
           duplicates++;
           if (!skipDuplicates) {
             errors.push({ row: idx + 1, message: `Duplicate title in ${d.domain} / ${d.jobRole}` });
           }
-          return;
+          continue;
         }
         const id = `q_${crypto.randomUUID().slice(0, 8)}`;
         const code = `QB-IMP-${crypto.randomInt(1000, 9999)}`;
-        insQ.run(
+        await tx.run(
+          `INSERT INTO qb_questions (
+            id, organization_id, question_code, title, description, domain, job_role, module, topic, subtopic,
+            technology, technology_version, difficulty, experience_level, question_type, expected_answer,
+            alternative_answers_json, evaluation_rubric, max_marks, weightage, expected_duration_seconds, priority,
+            tags_json, interview_frequency, is_mandatory, is_critical, code_snippet, code_language,
+            created_by, approved_by, version, status, content_hash, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
           id,
           ctx.organizationId,
           code,
@@ -476,20 +495,26 @@ export function createQuestionBankRouter(db: DatabaseSync) {
           now,
         );
         inserted++;
-      });
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+      }
+    });
 
     const importId = `imp_${crypto.randomUUID().slice(0, 8)}`;
-    db.prepare(`
-      INSERT INTO qb_question_imports (id, organization_id, imported_by, file_name, total_rows, inserted_rows, duplicate_rows, failed_rows, errors_json, status, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Completed', ?)
-    `).run(importId, ctx.organizationId, ctx.userId, 'batch-import', rows.length, inserted, duplicates, errors.length, JSON.stringify(errors), now);
+    await db.run(
+      `INSERT INTO qb_question_imports (id, organization_id, imported_by, file_name, total_rows, inserted_rows, duplicate_rows, failed_rows, errors_json, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Completed', ?)`,
+      importId,
+      ctx.organizationId,
+      ctx.userId,
+      'batch-import',
+      rows.length,
+      inserted,
+      duplicates,
+      errors.length,
+      JSON.stringify(errors),
+      now,
+    );
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -503,18 +528,17 @@ export function createQuestionBankRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { importId, total: rows.length, inserted, duplicates, failed: errors.length, errors }, undefined, 201);
   });
 
-  router.get('/export/xlsx', (req: GatewayRequest, res) => {
+  router.get('/export/xlsx', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'question:read')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing question:read permission');
     }
-    const rows = db
-      .prepare(
-        `SELECT question_code, title, description, domain, job_role, module, topic, subtopic,
-                difficulty, question_type, max_marks, expected_duration_seconds, priority, status
-         FROM qb_questions WHERE organization_id = ? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 5000`,
-      )
-      .all(ctx.organizationId);
+    const rows = await db.all(
+      `SELECT question_code, title, description, domain, job_role, module, topic, subtopic,
+              difficulty, question_type, max_marks, expected_duration_seconds, priority, status
+       FROM qb_questions WHERE organization_id = ? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 5000`,
+      ctx.organizationId,
+    );
 
     const ws = XLSX.utils.json_to_sheet(rows);
     const wb = XLSX.utils.book_new();
@@ -527,22 +551,21 @@ export function createQuestionBankRouter(db: DatabaseSync) {
   });
 
   // Collections
-  router.get('/collections', (req: GatewayRequest, res) => {
+  router.get('/collections', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
-    const collections = db
-      .prepare(
-        `SELECT c.*, COUNT(ci.question_id) as question_count,
-                GROUP_CONCAT(ci.question_id) as question_ids_csv
-         FROM qb_question_collections c
-         LEFT JOIN qb_question_collection_items ci ON ci.collection_id = c.id
-         WHERE c.organization_id = ?
-         GROUP BY c.id ORDER BY c.created_at DESC`,
-      )
-      .all(ctx.organizationId);
+    const collections = await db.all(
+      `SELECT c.*, COUNT(ci.question_id) as question_count,
+              GROUP_CONCAT(ci.question_id) as question_ids_csv
+       FROM qb_question_collections c
+       LEFT JOIN qb_question_collection_items ci ON ci.collection_id = c.id
+       WHERE c.organization_id = ?
+       GROUP BY c.id ORDER BY c.created_at DESC`,
+      ctx.organizationId,
+    );
     return sendOk(res, req, svc, { collections });
   });
 
-  router.post('/collections', (req: GatewayRequest, res) => {
+  router.post('/collections', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'question:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing question:write permission');
@@ -553,15 +576,28 @@ export function createQuestionBankRouter(db: DatabaseSync) {
     }
     const id = `col_${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
-    db.prepare(`
-      INSERT INTO qb_question_collections (id, organization_id, name, description, job_role, created_by, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(id, ctx.organizationId, parsed.data.name, parsed.data.description || '', parsed.data.jobRole || '', ctx.userId, now);
+    await db.run(
+      `INSERT INTO qb_question_collections (id, organization_id, name, description, job_role, created_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      ctx.organizationId,
+      parsed.data.name,
+      parsed.data.description || '',
+      parsed.data.jobRole || '',
+      ctx.userId,
+      now,
+    );
 
-    const insItem = db.prepare('INSERT OR IGNORE INTO qb_question_collection_items (collection_id, question_id, sort_order) VALUES (?, ?, ?)');
-    parsed.data.questionIds.forEach((qid, idx) => insItem.run(id, qid, idx + 1));
+    for (const [idx, qid] of parsed.data.questionIds.entries()) {
+      await db.run(
+        'INSERT OR IGNORE INTO qb_question_collection_items (collection_id, question_id, sort_order) VALUES (?, ?, ?)',
+        id,
+        qid,
+        idx + 1,
+      );
+    }
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -575,14 +611,16 @@ export function createQuestionBankRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { collectionId: id }, undefined, 201);
   });
 
-  router.patch('/collections/:id', (req: GatewayRequest, res) => {
+  router.patch('/collections/:id', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'question:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing question:write permission');
     }
-    const existing = db
-      .prepare('SELECT id FROM qb_question_collections WHERE id = ? AND organization_id = ?')
-      .get(req.params.id, ctx.organizationId);
+    const existing = await db.get(
+      'SELECT id FROM qb_question_collections WHERE id = ? AND organization_id = ?',
+      req.params.id,
+      ctx.organizationId,
+    );
     if (!existing) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Question collection not found');
 
     const parsed = CreateQuestionCollectionSchema.partial().safeParse(req.body);
@@ -591,21 +629,32 @@ export function createQuestionBankRouter(db: DatabaseSync) {
     }
 
     const d = parsed.data;
-    db.prepare(`
-      UPDATE qb_question_collections SET
+    await db.run(
+      `UPDATE qb_question_collections SET
         name = COALESCE(?, name),
         description = COALESCE(?, description),
         job_role = COALESCE(?, job_role)
-      WHERE id = ? AND organization_id = ?
-    `).run(d.name ?? null, d.description ?? null, d.jobRole ?? null, req.params.id, ctx.organizationId);
+       WHERE id = ? AND organization_id = ?`,
+      d.name ?? null,
+      d.description ?? null,
+      d.jobRole ?? null,
+      req.params.id,
+      ctx.organizationId,
+    );
 
     if (d.questionIds !== undefined) {
-      db.prepare('DELETE FROM qb_question_collection_items WHERE collection_id = ?').run(req.params.id);
-      const insItem = db.prepare('INSERT OR IGNORE INTO qb_question_collection_items (collection_id, question_id, sort_order) VALUES (?, ?, ?)');
-      d.questionIds.forEach((qid, idx) => insItem.run(req.params.id, qid, idx + 1));
+      await db.run('DELETE FROM qb_question_collection_items WHERE collection_id = ?', req.params.id);
+      for (const [idx, qid] of d.questionIds.entries()) {
+        await db.run(
+          'INSERT OR IGNORE INTO qb_question_collection_items (collection_id, question_id, sort_order) VALUES (?, ?, ?)',
+          req.params.id,
+          qid,
+          idx + 1,
+        );
+      }
     }
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -618,20 +667,22 @@ export function createQuestionBankRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { updated: true, collectionId: req.params.id });
   });
 
-  router.delete('/collections/:id', (req: GatewayRequest, res) => {
+  router.delete('/collections/:id', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'question:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing question:write permission');
     }
-    const existing = db
-      .prepare('SELECT id, name FROM qb_question_collections WHERE id = ? AND organization_id = ?')
-      .get(req.params.id, ctx.organizationId) as { id: string; name: string } | undefined;
+    const existing = await db.get<{ id: string; name: string }>(
+      'SELECT id, name FROM qb_question_collections WHERE id = ? AND organization_id = ?',
+      req.params.id,
+      ctx.organizationId,
+    );
     if (!existing) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Question collection not found');
 
-    db.prepare('DELETE FROM qb_question_collection_items WHERE collection_id = ?').run(req.params.id);
-    db.prepare('DELETE FROM qb_question_collections WHERE id = ? AND organization_id = ?').run(req.params.id, ctx.organizationId);
+    await db.run('DELETE FROM qb_question_collection_items WHERE collection_id = ?', req.params.id);
+    await db.run('DELETE FROM qb_question_collections WHERE id = ? AND organization_id = ?', req.params.id, ctx.organizationId);
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,

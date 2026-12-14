@@ -1,49 +1,46 @@
 import crypto from 'node:crypto';
-import express from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { AppDatabase } from '../../database/runtime-db.ts';
 import { CreateCustomRoleSchema, CreateUserSchema } from '../../packages/validation/index.ts';
-import { appendAuditLog, sendError, sendOk, type GatewayRequest } from '../../packages/api-client/service-kit.ts';
+import { appendAuditLog, createServiceRouter, sendError, sendOk, type GatewayRequest } from '../../packages/api-client/service-kit.ts';
 import { hasPermission } from '../../packages/security/index.ts';
 import { dispatchTransactionalEmail } from '../notification-service/index.ts';
 
-export function createUserRouter(db: DatabaseSync) {
-  const router = express.Router();
+export function createUserRouter(db: AppDatabase) {
+  const router = createServiceRouter();
   const svc = 'user-service';
 
   router.get('/health', (_req, res) => {
     res.json({ service: svc, status: 'healthy', schema: 'authorization' });
   });
 
-  router.get('/', (req: GatewayRequest, res) => {
+  router.get('/', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'user:read') && !hasPermission(ctx.permissions, 'interview:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing user:read permission');
     }
 
-    const users = db
-      .prepare(
-        `SELECT u.id, u.email, u.full_name, u.title, u.timezone, u.is_active, u.last_login_at,
-                m.role_code, m.department_id, d.name as department_name
-         FROM identity_users u
-         JOIN org_memberships m ON m.user_id = u.id
-         LEFT JOIN org_departments d ON d.id = m.department_id
-         WHERE m.organization_id = ?
-         ORDER BY u.full_name ASC`,
-      )
-      .all(ctx.organizationId);
+    const users = await db.all(
+      `SELECT u.id, u.email, u.full_name, u.title, u.timezone, u.is_active, u.last_login_at,
+              m.role_code, m.department_id, d.name as department_name
+       FROM identity_users u
+       JOIN org_memberships m ON m.user_id = u.id
+       LEFT JOIN org_departments d ON d.id = m.department_id
+       WHERE m.organization_id = ?
+       ORDER BY u.full_name ASC`,
+      ctx.organizationId,
+    );
 
-    const roles = db
-      .prepare(
-        `SELECT r.*, GROUP_CONCAT(rp.permission_code) as permissions_csv
-         FROM authz_roles r
-         LEFT JOIN authz_role_permissions rp ON rp.role_id = r.id
-         WHERE r.organization_id IS NULL OR r.organization_id = ?
-         GROUP BY r.id
-         ORDER BY r.is_system DESC, r.name ASC`,
-      )
-      .all(ctx.organizationId);
+    const roles = await db.all(
+      `SELECT r.*, GROUP_CONCAT(rp.permission_code) as permissions_csv
+       FROM authz_roles r
+       LEFT JOIN authz_role_permissions rp ON rp.role_id = r.id
+       WHERE r.organization_id IS NULL OR r.organization_id = ?
+       GROUP BY r.id
+       ORDER BY r.is_system DESC, r.name ASC`,
+      ctx.organizationId,
+    );
 
-    const allPermissions = db.prepare('SELECT * FROM authz_permissions ORDER BY category ASC, code ASC').all();
+    const allPermissions = await db.all('SELECT * FROM authz_permissions ORDER BY category ASC, code ASC');
 
     return sendOk(res, req, svc, { users, roles, permissions: allPermissions });
   });
@@ -61,25 +58,38 @@ export function createUserRouter(db: DatabaseSync) {
 
     const d = parsed.data;
     const now = new Date().toISOString();
-    let user = db.prepare('SELECT id FROM identity_users WHERE email = ?').get(d.email) as { id: string } | undefined;
+    let user = await db.get<{ id: string }>('SELECT id FROM identity_users WHERE email = ?', d.email);
 
     if (!user) {
       const userId = `usr_${crypto.randomUUID().slice(0, 8)}`;
-      db.prepare(`
-        INSERT INTO identity_users (id, email, full_name, title, timezone, is_active, is_super_admin, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?)
-      `).run(userId, d.email, d.fullName, d.title || '', d.timezone, now, now);
+      await db.run(
+        `INSERT INTO identity_users (id, email, full_name, title, timezone, is_active, is_super_admin, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?)`,
+        userId,
+        d.email,
+        d.fullName,
+        d.title || '',
+        d.timezone,
+        now,
+        now,
+      );
       user = { id: userId };
     }
 
-    db.prepare(`
-      INSERT INTO org_memberships (id, organization_id, user_id, department_id, role_code, is_active, created_at)
-      VALUES (?, ?, ?, ?, ?, 1, ?)
-      ON CONFLICT(organization_id, user_id) DO UPDATE SET
-        role_code = excluded.role_code,
-        department_id = excluded.department_id,
-        is_active = 1
-    `).run(`mem_${crypto.randomUUID().slice(0, 8)}`, ctx.organizationId, user.id, d.departmentId || null, d.roleCode, now);
+    await db.run(
+      `INSERT INTO org_memberships (id, organization_id, user_id, department_id, role_code, is_active, created_at)
+       VALUES (?, ?, ?, ?, ?, 1, ?)
+       ON CONFLICT(organization_id, user_id) DO UPDATE SET
+         role_code = excluded.role_code,
+         department_id = excluded.department_id,
+         is_active = 1`,
+      `mem_${crypto.randomUUID().slice(0, 8)}`,
+      ctx.organizationId,
+      user.id,
+      d.departmentId || null,
+      d.roleCode,
+      now,
+    );
 
     await dispatchTransactionalEmail(db, {
       organizationId: ctx.organizationId,
@@ -91,7 +101,7 @@ export function createUserRouter(db: DatabaseSync) {
       correlationId: req.correlationId || 'cor_unknown',
     });
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -105,28 +115,30 @@ export function createUserRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { userId: user.id, email: d.email, roleCode: d.roleCode }, undefined, 201);
   });
 
-  router.patch('/:userId/status', (req: GatewayRequest, res) => {
+  router.patch('/:userId/status', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'user:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing user:write permission');
     }
     const { isActive, roleCode } = req.body as { isActive?: boolean; roleCode?: string };
     if (isActive !== undefined) {
-      db.prepare('UPDATE org_memberships SET is_active = ? WHERE organization_id = ? AND user_id = ?').run(
+      await db.run(
+        'UPDATE org_memberships SET is_active = ? WHERE organization_id = ? AND user_id = ?',
         isActive ? 1 : 0,
         ctx.organizationId,
         req.params.userId,
       );
     }
     if (roleCode) {
-      db.prepare('UPDATE org_memberships SET role_code = ? WHERE organization_id = ? AND user_id = ?').run(
+      await db.run(
+        'UPDATE org_memberships SET role_code = ? WHERE organization_id = ? AND user_id = ?',
         roleCode,
         ctx.organizationId,
         req.params.userId,
       );
     }
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -140,7 +152,7 @@ export function createUserRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { updated: true });
   });
 
-  router.patch('/:userId', (req: GatewayRequest, res) => {
+  router.patch('/:userId', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'user:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing user:write permission');
@@ -155,29 +167,35 @@ export function createUserRouter(db: DatabaseSync) {
     };
     const now = new Date().toISOString();
 
-    const membership = db
-      .prepare('SELECT id FROM org_memberships WHERE organization_id = ? AND user_id = ?')
-      .get(ctx.organizationId, req.params.userId);
+    const membership = await db.get(
+      'SELECT id FROM org_memberships WHERE organization_id = ? AND user_id = ?',
+      ctx.organizationId,
+      req.params.userId,
+    );
     if (!membership) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Member not found in organization');
 
     if (fullName !== undefined || title !== undefined || timezone !== undefined) {
-      db.prepare(`
-        UPDATE identity_users SET
+      await db.run(
+        `UPDATE identity_users SET
           full_name = COALESCE(?, full_name),
           title = COALESCE(?, title),
           timezone = COALESCE(?, timezone),
           updated_at = ?
-        WHERE id = ?
-      `).run(fullName?.trim() || null, title ?? null, timezone ?? null, now, req.params.userId);
+         WHERE id = ?`,
+        fullName?.trim() || null,
+        title ?? null,
+        timezone ?? null,
+        now,
+        req.params.userId,
+      );
     }
 
-    db.prepare(`
-      UPDATE org_memberships SET
+    await db.run(
+      `UPDATE org_memberships SET
         role_code = COALESCE(?, role_code),
-        department_id = CASE WHEN ? THEN ? ELSE department_id END,
+        department_id = CASE WHEN ? = 1 THEN ? ELSE department_id END,
         is_active = COALESCE(?, is_active)
-      WHERE organization_id = ? AND user_id = ?
-    `).run(
+       WHERE organization_id = ? AND user_id = ?`,
       roleCode ?? null,
       departmentId !== undefined ? 1 : 0,
       departmentId || null,
@@ -186,7 +204,7 @@ export function createUserRouter(db: DatabaseSync) {
       req.params.userId,
     );
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -200,7 +218,7 @@ export function createUserRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { updated: true });
   });
 
-  router.delete('/:userId', (req: GatewayRequest, res) => {
+  router.delete('/:userId', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'user:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing user:write permission');
@@ -208,11 +226,12 @@ export function createUserRouter(db: DatabaseSync) {
     if (req.params.userId === ctx.userId) {
       return sendError(res, req, svc, 400, 'SELF_DELETE_BLOCKED', 'You cannot remove your own active membership');
     }
-    db.prepare('DELETE FROM org_memberships WHERE organization_id = ? AND user_id = ?').run(
+    await db.run(
+      'DELETE FROM org_memberships WHERE organization_id = ? AND user_id = ?',
       ctx.organizationId,
       req.params.userId,
     );
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -224,7 +243,7 @@ export function createUserRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { deleted: true, userId: req.params.userId });
   });
 
-  router.post('/roles', (req: GatewayRequest, res) => {
+  router.post('/roles', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'role:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing role:write permission');
@@ -236,17 +255,22 @@ export function createUserRouter(db: DatabaseSync) {
 
     const roleId = `role_${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
-    db.prepare(`
-      INSERT INTO authz_roles (id, organization_id, code, name, description, is_system, created_at)
-      VALUES (?, ?, ?, ?, ?, 0, ?)
-    `).run(roleId, ctx.organizationId, parsed.data.code, parsed.data.name, parsed.data.description || '', now);
+    await db.run(
+      `INSERT INTO authz_roles (id, organization_id, code, name, description, is_system, created_at)
+       VALUES (?, ?, ?, ?, ?, 0, ?)`,
+      roleId,
+      ctx.organizationId,
+      parsed.data.code,
+      parsed.data.name,
+      parsed.data.description || '',
+      now,
+    );
 
-    const insPerm = db.prepare('INSERT OR IGNORE INTO authz_role_permissions (role_id, permission_code) VALUES (?, ?)');
     for (const perm of parsed.data.permissions) {
-      insPerm.run(roleId, perm);
+      await db.run('INSERT OR IGNORE INTO authz_role_permissions (role_id, permission_code) VALUES (?, ?)', roleId, perm);
     }
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -260,14 +284,16 @@ export function createUserRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { roleId, code: parsed.data.code }, undefined, 201);
   });
 
-  router.patch('/roles/:roleId', (req: GatewayRequest, res) => {
+  router.patch('/roles/:roleId', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'role:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing role:write permission');
     }
-    const role = db
-      .prepare('SELECT id, is_system FROM authz_roles WHERE id = ? AND organization_id = ?')
-      .get(req.params.roleId, ctx.organizationId) as { id: string; is_system: number } | undefined;
+    const role = await db.get<{ id: string; is_system: number }>(
+      'SELECT id, is_system FROM authz_roles WHERE id = ? AND organization_id = ?',
+      req.params.roleId,
+      ctx.organizationId,
+    );
     if (!role) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Custom role not found');
     if (role.is_system) return sendError(res, req, svc, 400, 'SYSTEM_ROLE_IMMUTABLE', 'System roles cannot be deleted');
 
@@ -276,20 +302,24 @@ export function createUserRouter(db: DatabaseSync) {
       description?: string;
       permissions?: string[];
     };
-    db.prepare(`
-      UPDATE authz_roles SET
+    await db.run(
+      `UPDATE authz_roles SET
         name = COALESCE(?, name),
         description = COALESCE(?, description)
-      WHERE id = ?
-    `).run(name ?? null, description ?? null, role.id);
+       WHERE id = ?`,
+      name ?? null,
+      description ?? null,
+      role.id,
+    );
 
     if (Array.isArray(permissions)) {
-      db.prepare('DELETE FROM authz_role_permissions WHERE role_id = ?').run(role.id);
-      const insPerm = db.prepare('INSERT OR IGNORE INTO authz_role_permissions (role_id, permission_code) VALUES (?, ?)');
-      for (const perm of permissions) insPerm.run(role.id, perm);
+      await db.run('DELETE FROM authz_role_permissions WHERE role_id = ?', role.id);
+      for (const perm of permissions) {
+        await db.run('INSERT OR IGNORE INTO authz_role_permissions (role_id, permission_code) VALUES (?, ?)', role.id, perm);
+      }
     }
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -302,21 +332,23 @@ export function createUserRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { updated: true, roleId: role.id });
   });
 
-  router.delete('/roles/:roleId', (req: GatewayRequest, res) => {
+  router.delete('/roles/:roleId', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'role:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing role:write permission');
     }
-    const role = db
-      .prepare('SELECT id, is_system FROM authz_roles WHERE id = ? AND organization_id = ?')
-      .get(req.params.roleId, ctx.organizationId) as { id: string; is_system: number } | undefined;
+    const role = await db.get<{ id: string; is_system: number }>(
+      'SELECT id, is_system FROM authz_roles WHERE id = ? AND organization_id = ?',
+      req.params.roleId,
+      ctx.organizationId,
+    );
     if (!role) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Custom role not found');
     if (role.is_system) return sendError(res, req, svc, 400, 'SYSTEM_ROLE_IMMUTABLE', 'System roles cannot be deleted');
 
-    db.prepare('DELETE FROM authz_role_permissions WHERE role_id = ?').run(role.id);
-    db.prepare('DELETE FROM authz_roles WHERE id = ?').run(role.id);
+    await db.run('DELETE FROM authz_role_permissions WHERE role_id = ?', role.id);
+    await db.run('DELETE FROM authz_roles WHERE id = ?', role.id);
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,

@@ -323,6 +323,14 @@ export function getRuntimeConfig() {
     livekitApiKey: process.env.LIVEKIT_API_KEY || '',
     livekitApiSecret: process.env.LIVEKIT_API_SECRET || '',
     supabaseUrl: process.env.NEXT_PUBLIC_SUPABASE_URL || '',
+    supabasePublishableKey: process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || '',
+    supabaseServiceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY || '',
+    databaseUrl:
+      process.env.DATABASE_URL ||
+      process.env.POSTGRES_URL ||
+      process.env.POSTGRES_URL_NON_POOLING ||
+      process.env.SUPABASE_DB_URL ||
+      '',
     sqliteDbPath:
       process.env.SQLITE_DB_PATH ||
       (process.env.VERCEL ? '/tmp/talentgrid-interview-platform.sqlite' : './data/interview-platform.sqlite'),

@@ -1,39 +1,37 @@
 import crypto from 'node:crypto';
-import express from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { AppDatabase } from '../../database/runtime-db.ts';
 import { CreateJobProfileSchema, UpdateJobProfileSchema } from '../../packages/validation/index.ts';
-import { appendAuditLog, sendError, sendOk, type GatewayRequest } from '../../packages/api-client/service-kit.ts';
+import { appendAuditLog, createServiceRouter, sendError, sendOk, type GatewayRequest } from '../../packages/api-client/service-kit.ts';
 import { hasPermission } from '../../packages/security/index.ts';
 
-export function createJobRouter(db: DatabaseSync) {
-  const router = express.Router();
+export function createJobRouter(db: AppDatabase) {
+  const router = createServiceRouter();
   const svc = 'job-service';
 
   router.get('/health', (_req, res) => {
     res.json({ service: svc, status: 'healthy', schema: 'job' });
   });
 
-  router.get('/', (req: GatewayRequest, res) => {
+  router.get('/', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'job:read')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing job:read permission');
     }
 
-    const jobs = db
-      .prepare(
-        `SELECT j.*, d.name as department_name, sc.name as criteria_name
-         FROM job_profiles j
-         LEFT JOIN org_departments d ON d.id = j.department_id
-         LEFT JOIN eval_selection_criteria sc ON sc.id = j.selection_criteria_id
-         WHERE j.organization_id = ?
-         ORDER BY j.created_at DESC`,
-      )
-      .all(ctx.organizationId);
+    const jobs = await db.all(
+      `SELECT j.*, d.name as department_name, sc.name as criteria_name
+       FROM job_profiles j
+       LEFT JOIN org_departments d ON d.id = j.department_id
+       LEFT JOIN eval_selection_criteria sc ON sc.id = j.selection_criteria_id
+       WHERE j.organization_id = ?
+       ORDER BY j.created_at DESC`,
+      ctx.organizationId,
+    );
 
     return sendOk(res, req, svc, { jobs });
   });
 
-  router.post('/', (req: GatewayRequest, res) => {
+  router.post('/', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'job:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing job:write permission');
@@ -48,13 +46,12 @@ export function createJobRouter(db: DatabaseSync) {
     const id = `job_${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
 
-    db.prepare(`
-      INSERT INTO job_profiles (
+    await db.run(
+      `INSERT INTO job_profiles (
         id, organization_id, job_code, title, department_id, description, required_experience_years,
         mandatory_skills_json, optional_skills_json, required_technologies_json, interview_rounds_json,
         overall_passing_score, selection_criteria_id, is_template, status, created_by, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       ctx.organizationId,
       d.jobCode,
@@ -75,18 +72,32 @@ export function createJobRouter(db: DatabaseSync) {
       now,
     );
 
-    const insSkill = db.prepare(`
-      INSERT INTO job_skills (id, organization_id, job_id, skill_name, is_mandatory, min_score)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `);
     for (const s of d.mandatorySkills) {
-      insSkill.run(`jsk_${crypto.randomUUID().slice(0, 8)}`, ctx.organizationId, id, s, 1, d.overallPassingScore);
+      await db.run(
+        `INSERT INTO job_skills (id, organization_id, job_id, skill_name, is_mandatory, min_score)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        `jsk_${crypto.randomUUID().slice(0, 8)}`,
+        ctx.organizationId,
+        id,
+        s,
+        1,
+        d.overallPassingScore,
+      );
     }
     for (const s of d.optionalSkills) {
-      insSkill.run(`jsk_${crypto.randomUUID().slice(0, 8)}`, ctx.organizationId, id, s, 0, 50);
+      await db.run(
+        `INSERT INTO job_skills (id, organization_id, job_id, skill_name, is_mandatory, min_score)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        `jsk_${crypto.randomUUID().slice(0, 8)}`,
+        ctx.organizationId,
+        id,
+        s,
+        0,
+        50,
+      );
     }
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -97,18 +108,20 @@ export function createJobRouter(db: DatabaseSync) {
       metadata: { jobCode: d.jobCode, title: d.title },
     });
 
-    return sendOk(res, req, svc, { job: db.prepare('SELECT * FROM job_profiles WHERE id = ?').get(id) }, undefined, 201);
+    return sendOk(res, req, svc, { job: await db.get('SELECT * FROM job_profiles WHERE id = ?', id) }, undefined, 201);
   });
 
-  router.patch('/:id', (req: GatewayRequest, res) => {
+  router.patch('/:id', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'job:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing job:write permission');
     }
 
-    const existing = db
-      .prepare('SELECT * FROM job_profiles WHERE id = ? AND organization_id = ?')
-      .get(req.params.id, ctx.organizationId) as Record<string, unknown> | undefined;
+    const existing = await db.get<Record<string, unknown>>(
+      'SELECT * FROM job_profiles WHERE id = ? AND organization_id = ?',
+      req.params.id,
+      ctx.organizationId,
+    );
     if (!existing) {
       return sendError(res, req, svc, 404, 'NOT_FOUND', 'Job profile not found');
     }
@@ -121,11 +134,11 @@ export function createJobRouter(db: DatabaseSync) {
     const d = parsed.data;
     const now = new Date().toISOString();
 
-    db.prepare(`
-      UPDATE job_profiles SET
+    await db.run(
+      `UPDATE job_profiles SET
         job_code = COALESCE(?, job_code),
         title = COALESCE(?, title),
-        department_id = CASE WHEN ? THEN ? ELSE department_id END,
+        department_id = CASE WHEN ? = 1 THEN ? ELSE department_id END,
         description = COALESCE(?, description),
         required_experience_years = COALESCE(?, required_experience_years),
         mandatory_skills_json = COALESCE(?, mandatory_skills_json),
@@ -133,12 +146,11 @@ export function createJobRouter(db: DatabaseSync) {
         required_technologies_json = COALESCE(?, required_technologies_json),
         interview_rounds_json = COALESCE(?, interview_rounds_json),
         overall_passing_score = COALESCE(?, overall_passing_score),
-        selection_criteria_id = CASE WHEN ? THEN ? ELSE selection_criteria_id END,
+        selection_criteria_id = CASE WHEN ? = 1 THEN ? ELSE selection_criteria_id END,
         is_template = COALESCE(?, is_template),
         status = COALESCE(?, status),
         updated_at = ?
-      WHERE id = ? AND organization_id = ?
-    `).run(
+       WHERE id = ? AND organization_id = ?`,
       d.jobCode ?? null,
       d.title ?? null,
       d.departmentId !== undefined ? 1 : 0,
@@ -160,19 +172,37 @@ export function createJobRouter(db: DatabaseSync) {
     );
 
     if (d.mandatorySkills !== undefined || d.optionalSkills !== undefined) {
-      db.prepare('DELETE FROM job_skills WHERE job_id = ? AND organization_id = ?').run(req.params.id, ctx.organizationId);
+      await db.run('DELETE FROM job_skills WHERE job_id = ? AND organization_id = ?', req.params.id, ctx.organizationId);
       const mand = d.mandatorySkills ?? (JSON.parse(String(existing.mandatory_skills_json || '[]')) as string[]);
       const opt = d.optionalSkills ?? (JSON.parse(String(existing.optional_skills_json || '[]')) as string[]);
       const passScore = d.overallPassingScore ?? Number(existing.overall_passing_score || 70);
-      const insSkill = db.prepare(`
-        INSERT INTO job_skills (id, organization_id, job_id, skill_name, is_mandatory, min_score)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `);
-      for (const s of mand) insSkill.run(`jsk_${crypto.randomUUID().slice(0, 8)}`, ctx.organizationId, req.params.id, s, 1, passScore);
-      for (const s of opt) insSkill.run(`jsk_${crypto.randomUUID().slice(0, 8)}`, ctx.organizationId, req.params.id, s, 0, 50);
+      for (const s of mand) {
+        await db.run(
+          `INSERT INTO job_skills (id, organization_id, job_id, skill_name, is_mandatory, min_score)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          `jsk_${crypto.randomUUID().slice(0, 8)}`,
+          ctx.organizationId,
+          req.params.id,
+          s,
+          1,
+          passScore,
+        );
+      }
+      for (const s of opt) {
+        await db.run(
+          `INSERT INTO job_skills (id, organization_id, job_id, skill_name, is_mandatory, min_score)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          `jsk_${crypto.randomUUID().slice(0, 8)}`,
+          ctx.organizationId,
+          req.params.id,
+          s,
+          0,
+          50,
+        );
+      }
     }
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -183,33 +213,37 @@ export function createJobRouter(db: DatabaseSync) {
       metadata: { title: d.title ?? existing.title, status: d.status ?? existing.status },
     });
 
-    return sendOk(res, req, svc, { job: db.prepare('SELECT * FROM job_profiles WHERE id = ?').get(req.params.id) });
+    return sendOk(res, req, svc, { job: await db.get('SELECT * FROM job_profiles WHERE id = ?', req.params.id) });
   });
 
-  router.delete('/:id', (req: GatewayRequest, res) => {
+  router.delete('/:id', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'job:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing job:write permission');
     }
 
-    const existing = db
-      .prepare('SELECT id, title FROM job_profiles WHERE id = ? AND organization_id = ?')
-      .get(req.params.id, ctx.organizationId) as { id: string; title: string } | undefined;
+    const existing = await db.get<{ id: string; title: string }>(
+      'SELECT id, title FROM job_profiles WHERE id = ? AND organization_id = ?',
+      req.params.id,
+      ctx.organizationId,
+    );
     if (!existing) {
       return sendError(res, req, svc, 404, 'NOT_FOUND', 'Job profile not found');
     }
 
-    const activeInterview = db
-      .prepare("SELECT id FROM int_interviews WHERE job_id = ? AND organization_id = ? AND status NOT IN ('Cancelled', 'Closed') LIMIT 1")
-      .get(req.params.id, ctx.organizationId);
+    const activeInterview = await db.get(
+      "SELECT id FROM int_interviews WHERE job_id = ? AND organization_id = ? AND status NOT IN ('Cancelled', 'Closed') LIMIT 1",
+      req.params.id,
+      ctx.organizationId,
+    );
     if (activeInterview) {
       return sendError(res, req, svc, 409, 'JOB_IN_USE', 'Cannot delete a job profile with active scheduled interviews. Close or cancel them first.');
     }
 
-    db.prepare('DELETE FROM job_skills WHERE job_id = ? AND organization_id = ?').run(req.params.id, ctx.organizationId);
-    db.prepare('DELETE FROM job_profiles WHERE id = ? AND organization_id = ?').run(req.params.id, ctx.organizationId);
+    await db.run('DELETE FROM job_skills WHERE job_id = ? AND organization_id = ?', req.params.id, ctx.organizationId);
+    await db.run('DELETE FROM job_profiles WHERE id = ? AND organization_id = ?', req.params.id, ctx.organizationId);
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,

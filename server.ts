@@ -8,8 +8,8 @@ import { createApiGateway } from './apps/api-gateway/index.ts';
 import { attachRealtimeWebSocketServer } from './apps/api-gateway/realtime-ws.ts';
 
 async function startServer() {
-  const db = getDatabase();
-  ensureSystemRbacInitialized(db);
+  const db = await getDatabase();
+  await ensureSystemRbacInitialized(db);
 
   const rootApp = express();
   const httpServer = http.createServer(rootApp);

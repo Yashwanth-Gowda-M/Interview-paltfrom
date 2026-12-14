@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
-import express from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { AppDatabase } from '../../database/runtime-db.ts';
 import {
   SaveQuestionEvaluationSchema,
   SubmitInterviewerScorecardSchema,
@@ -8,6 +7,7 @@ import {
 import {
   appendAuditLog,
   computeGrade,
+  createServiceRouter,
   getOrgGradingScale,
   sendError,
   sendOk,
@@ -17,61 +17,62 @@ import {
 import { hasPermission } from '../../packages/security/index.ts';
 import { RoleCode } from '../../packages/shared-types/index.ts';
 
-export function createAssessmentRouter(db: DatabaseSync) {
-  const router = express.Router();
+export function createAssessmentRouter(db: AppDatabase) {
+  const router = createServiceRouter();
   const svc = 'assessment-service';
 
   router.get('/health', (_req, res) => {
     res.json({ service: svc, status: 'healthy', schema: 'assessment' });
   });
 
-  router.get('/:interviewId', (req: GatewayRequest, res) => {
+  router.get('/:interviewId', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     // Candidates NEVER receive private real-time interviewer scores or notes
     if (ctx.roleCode === RoleCode.CANDIDATE || !hasPermission(ctx.permissions, 'assessment:read')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Unauthorized to view interviewer assessments');
     }
 
-    const interview = db
-      .prepare('SELECT id, blind_evaluation, aggregation_mode FROM int_interviews WHERE id = ? AND organization_id = ?')
-      .get(req.params.interviewId, ctx.organizationId) as
-      | { id: string; blind_evaluation: number; aggregation_mode: string }
-      | undefined;
+    const interview = await db.get<{ id: string; blind_evaluation: number; aggregation_mode: string }>(
+      'SELECT id, blind_evaluation, aggregation_mode FROM int_interviews WHERE id = ? AND organization_id = ?',
+      req.params.interviewId,
+      ctx.organizationId,
+    );
     if (!interview) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Interview not found');
 
-    const myScorecard = db
-      .prepare('SELECT * FROM asm_interviewer_scorecards WHERE interview_id = ? AND interviewer_id = ?')
-      .get(interview.id, ctx.userId) as { is_locked: number } | undefined;
+    const myScorecard = await db.get<{ is_locked: number }>(
+      'SELECT * FROM asm_interviewer_scorecards WHERE interview_id = ? AND interviewer_id = ?',
+      interview.id,
+      ctx.userId,
+    );
 
     const isBlindLocked =
       Boolean(interview.blind_evaluation) &&
       ctx.roleCode === RoleCode.INTERVIEWER &&
       !myScorecard?.is_locked;
 
-    const evaluations = db
-      .prepare(
-        `SELECT e.*, u.full_name as interviewer_name
-         FROM asm_question_evaluations e
-         JOIN identity_users u ON u.id = e.interviewer_id
-         WHERE e.interview_id = ? AND e.organization_id = ?
-         ${isBlindLocked ? 'AND e.interviewer_id = ?' : ''}
-         ORDER BY e.evaluated_at ASC`,
-      )
-      .all(...(isBlindLocked ? [interview.id, ctx.organizationId, ctx.userId] : [interview.id, ctx.organizationId]));
+    const evaluations = await db.all(
+      `SELECT e.*, u.full_name as interviewer_name
+       FROM asm_question_evaluations e
+       JOIN identity_users u ON u.id = e.interviewer_id
+       WHERE e.interview_id = ? AND e.organization_id = ?
+       ${isBlindLocked ? 'AND e.interviewer_id = ?' : ''}
+       ORDER BY e.evaluated_at ASC`,
+      ...(isBlindLocked ? [interview.id, ctx.organizationId, ctx.userId] : [interview.id, ctx.organizationId]),
+    );
 
-    const scorecards = db
-      .prepare(
-        `SELECT s.*, u.full_name as interviewer_name, u.title as interviewer_title
-         FROM asm_interviewer_scorecards s
-         JOIN identity_users u ON u.id = s.interviewer_id
-         WHERE s.interview_id = ? AND s.organization_id = ?
-         ${isBlindLocked ? 'AND s.interviewer_id = ?' : ''}`,
-      )
-      .all(...(isBlindLocked ? [interview.id, ctx.organizationId, ctx.userId] : [interview.id, ctx.organizationId]));
+    const scorecards = await db.all(
+      `SELECT s.*, u.full_name as interviewer_name, u.title as interviewer_title
+       FROM asm_interviewer_scorecards s
+       JOIN identity_users u ON u.id = s.interviewer_id
+       WHERE s.interview_id = ? AND s.organization_id = ?
+       ${isBlindLocked ? 'AND s.interviewer_id = ?' : ''}`,
+      ...(isBlindLocked ? [interview.id, ctx.organizationId, ctx.userId] : [interview.id, ctx.organizationId]),
+    );
 
-    const history = db
-      .prepare('SELECT * FROM asm_evaluation_history WHERE interview_id = ? ORDER BY created_at DESC LIMIT 50')
-      .all(interview.id);
+    const history = await db.all(
+      'SELECT * FROM asm_evaluation_history WHERE interview_id = ? ORDER BY created_at DESC LIMIT 50',
+      interview.id,
+    );
 
     return sendOk(res, req, svc, {
       blindHidden: isBlindLocked,
@@ -82,7 +83,7 @@ export function createAssessmentRouter(db: DatabaseSync) {
     });
   });
 
-  router.post('/:interviewId/grade', (req: GatewayRequest, res) => {
+  router.post('/:interviewId/grade', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (ctx.roleCode === RoleCode.CANDIDATE || !hasPermission(ctx.permissions, 'assessment:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing assessment:write permission');
@@ -94,11 +95,12 @@ export function createAssessmentRouter(db: DatabaseSync) {
     }
 
     const d = parsed.data;
-    const pq = db
-      .prepare('SELECT id, max_marks, status FROM qd_published_questions WHERE id = ? AND interview_id = ? AND organization_id = ?')
-      .get(d.publishedQuestionId, req.params.interviewId, ctx.organizationId) as
-      | { id: string; max_marks: number; status: string }
-      | undefined;
+    const pq = await db.get<{ id: string; max_marks: number; status: string }>(
+      'SELECT id, max_marks, status FROM qd_published_questions WHERE id = ? AND interview_id = ? AND organization_id = ?',
+      d.publishedQuestionId,
+      req.params.interviewId,
+      ctx.organizationId,
+    );
 
     if (!pq) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Published question not found');
 
@@ -114,24 +116,24 @@ export function createAssessmentRouter(db: DatabaseSync) {
       );
     }
 
-    const existing = db
-      .prepare('SELECT * FROM asm_question_evaluations WHERE published_question_id = ? AND interviewer_id = ?')
-      .get(d.publishedQuestionId, ctx.userId) as
-      | { id: string; is_locked: number; awarded_marks: number; outcome_type: string }
-      | undefined;
+    const existing = await db.get<{ id: string; is_locked: number; awarded_marks: number; outcome_type: string }>(
+      'SELECT * FROM asm_question_evaluations WHERE published_question_id = ? AND interviewer_id = ?',
+      d.publishedQuestionId,
+      ctx.userId,
+    );
 
     if (existing?.is_locked) {
       return sendError(res, req, svc, 409, 'EVALUATION_LOCKED', 'This evaluation is locked. Request authorized reopening first.');
     }
 
-    const scale = getOrgGradingScale(db, ctx.organizationId);
+    const scale = await getOrgGradingScale(db, ctx.organizationId);
     const pct = pq.max_marks > 0 ? (d.awardedMarks / pq.max_marks) * 100 : 0;
     const grade = computeGrade(pct, scale);
     const now = new Date().toISOString();
     const evalId = existing?.id || `ev_${crypto.randomUUID().slice(0, 8)}`;
 
-    db.prepare(`
-      INSERT INTO asm_question_evaluations (
+    await db.run(
+      `INSERT INTO asm_question_evaluations (
         id, organization_id, interview_id, published_question_id, interviewer_id, outcome_type,
         max_marks, awarded_marks, grade, technical_accuracy, conceptual_understanding,
         problem_solving, practical_knowledge, communication, answer_completeness,
@@ -152,8 +154,7 @@ export function createAssessmentRouter(db: DatabaseSync) {
         weaknesses = excluded.weaknesses,
         improvement_areas = excluded.improvement_areas,
         is_draft = excluded.is_draft,
-        updated_at = excluded.updated_at
-    `).run(
+        updated_at = excluded.updated_at`,
       evalId,
       ctx.organizationId,
       req.params.interviewId,
@@ -179,16 +180,15 @@ export function createAssessmentRouter(db: DatabaseSync) {
     );
 
     if (!d.isDraft && d.outcomeType === 'Evaluated') {
-      db.prepare("UPDATE qd_published_questions SET status = 'Evaluated' WHERE id = ?").run(d.publishedQuestionId);
+      await db.run("UPDATE qd_published_questions SET status = 'Evaluated' WHERE id = ?", d.publishedQuestionId);
     }
 
     if (existing) {
-      db.prepare(`
-        INSERT INTO asm_evaluation_history (
+      await db.run(
+        `INSERT INTO asm_evaluation_history (
           id, organization_id, evaluation_id, interview_id, changed_by,
           previous_marks, new_marks, previous_outcome, new_outcome, reason, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         `evh_${crypto.randomUUID().slice(0, 8)}`,
         ctx.organizationId,
         evalId,
@@ -203,7 +203,7 @@ export function createAssessmentRouter(db: DatabaseSync) {
       );
     }
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -214,7 +214,7 @@ export function createAssessmentRouter(db: DatabaseSync) {
       metadata: { interviewId: req.params.interviewId, awardedMarks: d.awardedMarks, maxMarks: pq.max_marks, outcomeType: d.outcomeType },
     });
 
-    writeOutboxEvent(db, {
+    await writeOutboxEvent(db, {
       eventName: 'question.evaluated',
       organizationId: ctx.organizationId,
       correlationId: req.correlationId || 'cor_unknown',
@@ -222,10 +222,12 @@ export function createAssessmentRouter(db: DatabaseSync) {
       payload: { interviewId: req.params.interviewId, evalId, grade },
     });
 
-    return sendOk(res, req, svc, { evaluation: db.prepare('SELECT * FROM asm_question_evaluations WHERE id = ?').get(evalId) });
+    return sendOk(res, req, svc, {
+      evaluation: await db.get('SELECT * FROM asm_question_evaluations WHERE id = ?', evalId),
+    });
   });
 
-  router.post('/:interviewId/submit-scorecard', (req: GatewayRequest, res) => {
+  router.post('/:interviewId/submit-scorecard', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (ctx.roleCode === RoleCode.CANDIDATE || !hasPermission(ctx.permissions, 'assessment:write')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing assessment:write permission');
@@ -236,27 +238,25 @@ export function createAssessmentRouter(db: DatabaseSync) {
       return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'Invalid scorecard submission', parsed.error.flatten());
     }
 
-    const myEvals = db
-      .prepare(
-        `SELECT awarded_marks, max_marks, outcome_type
-         FROM asm_question_evaluations
-         WHERE interview_id = ? AND interviewer_id = ? AND organization_id = ?`,
-      )
-      .all(req.params.interviewId, ctx.userId, ctx.organizationId) as Array<{
-      awarded_marks: number;
-      max_marks: number;
-      outcome_type: string;
-    }>;
+    const myEvals = await db.all<{ awarded_marks: number; max_marks: number; outcome_type: string }>(
+      `SELECT awarded_marks, max_marks, outcome_type
+       FROM asm_question_evaluations
+       WHERE interview_id = ? AND interviewer_id = ? AND organization_id = ?`,
+      req.params.interviewId,
+      ctx.userId,
+      ctx.organizationId,
+    );
 
     const eligible = myEvals.filter((e) => e.outcome_type !== 'Withdrawn' && e.outcome_type !== 'Awaiting Evaluation');
-    const totalAwarded = eligible.reduce((s, e) => s + e.awarded_marks, 0);
-    const totalMax = eligible.reduce((s, e) => s + e.max_marks, 0);
+    const totalAwarded = eligible.reduce((s, e) => s + Number(e.awarded_marks), 0);
+    const totalMax = eligible.reduce((s, e) => s + Number(e.max_marks), 0);
     const pct = totalMax > 0 ? Number(((totalAwarded / totalMax) * 100).toFixed(2)) : 0;
-    const grade = computeGrade(pct, getOrgGradingScale(db, ctx.organizationId));
+    const scale = await getOrgGradingScale(db, ctx.organizationId);
+    const grade = computeGrade(pct, scale);
     const now = new Date().toISOString();
 
-    db.prepare(`
-      INSERT INTO asm_interviewer_scorecards (
+    await db.run(
+      `INSERT INTO asm_interviewer_scorecards (
         id, organization_id, interview_id, interviewer_id, recommendation, overall_remarks,
         total_awarded, total_max, overall_percentage, grade, is_locked, submitted_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -268,8 +268,7 @@ export function createAssessmentRouter(db: DatabaseSync) {
         overall_percentage = excluded.overall_percentage,
         grade = excluded.grade,
         is_locked = excluded.is_locked,
-        submitted_at = excluded.submitted_at
-    `).run(
+        submitted_at = excluded.submitted_at`,
       `isc_${crypto.randomUUID().slice(0, 8)}`,
       ctx.organizationId,
       req.params.interviewId,
@@ -285,13 +284,14 @@ export function createAssessmentRouter(db: DatabaseSync) {
     );
 
     if (parsed.data.lockScorecard) {
-      db.prepare('UPDATE asm_question_evaluations SET is_draft = 0, is_locked = 1 WHERE interview_id = ? AND interviewer_id = ?').run(
+      await db.run(
+        'UPDATE asm_question_evaluations SET is_draft = 0, is_locked = 1 WHERE interview_id = ? AND interviewer_id = ?',
         req.params.interviewId,
         ctx.userId,
       );
     }
 
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
@@ -303,30 +303,34 @@ export function createAssessmentRouter(db: DatabaseSync) {
     });
 
     return sendOk(res, req, svc, {
-      scorecard: db
-        .prepare('SELECT * FROM asm_interviewer_scorecards WHERE interview_id = ? AND interviewer_id = ?')
-        .get(req.params.interviewId, ctx.userId),
+      scorecard: await db.get(
+        'SELECT * FROM asm_interviewer_scorecards WHERE interview_id = ? AND interviewer_id = ?',
+        req.params.interviewId,
+        ctx.userId,
+      ),
     });
   });
 
-  router.post('/:interviewId/reopen', (req: GatewayRequest, res) => {
+  router.post('/:interviewId/reopen', async (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'assessment:reopen')) {
       return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing assessment:reopen permission');
     }
     const { interviewerId, reason } = req.body as { interviewerId?: string; reason?: string };
     const target = interviewerId || ctx.userId;
-    db.prepare('UPDATE asm_question_evaluations SET is_locked = 0 WHERE interview_id = ? AND interviewer_id = ? AND organization_id = ?').run(
+    await db.run(
+      'UPDATE asm_question_evaluations SET is_locked = 0 WHERE interview_id = ? AND interviewer_id = ? AND organization_id = ?',
       req.params.interviewId,
       target,
       ctx.organizationId,
     );
-    db.prepare('UPDATE asm_interviewer_scorecards SET is_locked = 0 WHERE interview_id = ? AND interviewer_id = ? AND organization_id = ?').run(
+    await db.run(
+      'UPDATE asm_interviewer_scorecards SET is_locked = 0 WHERE interview_id = ? AND interviewer_id = ? AND organization_id = ?',
       req.params.interviewId,
       target,
       ctx.organizationId,
     );
-    appendAuditLog(db, {
+    await appendAuditLog(db, {
       organizationId: ctx.organizationId,
       actorId: ctx.userId,
       actorEmail: ctx.email,
