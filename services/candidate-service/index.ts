@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import express from 'express';
 import type { DatabaseSync } from 'node:sqlite';
-import { CreateCandidateSchema } from '../../packages/validation/index.ts';
+import { CreateCandidateSchema, UpdateCandidateSchema } from '../../packages/validation/index.ts';
 import {
   appendAuditLog,
   sendError,
@@ -165,6 +165,73 @@ export function createCandidateRouter(db: DatabaseSync) {
 
     const created = db.prepare('SELECT * FROM cand_candidates WHERE id = ?').get(id);
     return sendOk(res, req, svc, { candidate: created }, undefined, 201);
+  });
+
+  router.patch('/:id', (req: GatewayRequest, res) => {
+    const ctx = req.authContext!;
+    if (!hasPermission(ctx.permissions, 'candidate:write')) {
+      return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing candidate:write permission');
+    }
+    const existing = db
+      .prepare('SELECT * FROM cand_candidates WHERE id = ? AND organization_id = ? AND deleted_at IS NULL')
+      .get(req.params.id, ctx.organizationId);
+    if (!existing) {
+      return sendError(res, req, svc, 404, 'NOT_FOUND', 'Candidate not found');
+    }
+
+    const parsed = UpdateCandidateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'Invalid candidate update payload', parsed.error.flatten());
+    }
+
+    const d = parsed.data;
+    const now = new Date().toISOString();
+    db.prepare(`
+      UPDATE cand_candidates SET
+        full_name = COALESCE(?, full_name),
+        email = COALESCE(?, email),
+        phone = COALESCE(?, phone),
+        current_designation = COALESCE(?, current_designation),
+        total_experience_years = COALESCE(?, total_experience_years),
+        relevant_experience_years = COALESCE(?, relevant_experience_years),
+        applied_job_id = CASE WHEN ? THEN ? ELSE applied_job_id END,
+        skills_json = COALESCE(?, skills_json),
+        resume_summary = COALESCE(?, resume_summary),
+        recruiter_remarks = COALESCE(?, recruiter_remarks),
+        final_hiring_status = COALESCE(?, final_hiring_status),
+        retention_days = COALESCE(?, retention_days),
+        updated_at = ?
+      WHERE id = ? AND organization_id = ?
+    `).run(
+      d.fullName ?? null,
+      d.email ?? null,
+      d.phone ?? null,
+      d.currentDesignation ?? null,
+      d.totalExperienceYears ?? null,
+      d.relevantExperienceYears ?? null,
+      d.appliedJobId !== undefined ? 1 : 0,
+      d.appliedJobId || null,
+      d.skills ? JSON.stringify(d.skills) : null,
+      d.resumeSummary ?? null,
+      d.recruiterRemarks ?? null,
+      d.finalHiringStatus ?? null,
+      d.retentionDays ?? null,
+      now,
+      req.params.id,
+      ctx.organizationId,
+    );
+
+    appendAuditLog(db, {
+      organizationId: ctx.organizationId,
+      actorId: ctx.userId,
+      actorEmail: ctx.email,
+      action: 'candidate.updated',
+      resourceType: 'candidate',
+      resourceId: req.params.id,
+      correlationId: req.correlationId || 'cor_unknown',
+    });
+
+    return sendOk(res, req, svc, { candidate: db.prepare('SELECT * FROM cand_candidates WHERE id = ?').get(req.params.id) });
   });
 
   router.delete('/:id', (req: GatewayRequest, res) => {

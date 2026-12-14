@@ -6,6 +6,7 @@ import {
   BulkImportQuestionsSchema,
   CreateQuestionCollectionSchema,
   CreateQuestionSchema,
+  UpdateQuestionSchema,
 } from '../../packages/validation/index.ts';
 import { appendAuditLog, sendError, sendOk, type GatewayRequest } from '../../packages/api-client/service-kit.ts';
 import { hasPermission } from '../../packages/security/index.ts';
@@ -239,7 +240,26 @@ export function createQuestionBankRouter(db: DatabaseSync) {
       .get(req.params.id, ctx.organizationId) as Record<string, unknown> | undefined;
     if (!existing) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Question not found');
 
-    const body = req.body as Record<string, unknown>;
+    const parsed = UpdateQuestionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'Invalid question update payload', parsed.error.flatten());
+    }
+
+    const d = parsed.data;
+    const nextTitle = d.title ?? String(existing.title);
+    const nextDomain = d.domain ?? String(existing.domain);
+    const nextJobRole = d.jobRole ?? String(existing.job_role);
+    const nextHash = computeQuestionHash(nextTitle, nextDomain, nextJobRole);
+
+    if (nextHash !== String(existing.content_hash)) {
+      const dup = db
+        .prepare('SELECT id, question_code FROM qb_questions WHERE organization_id = ? AND content_hash = ? AND id != ? AND deleted_at IS NULL')
+        .get(ctx.organizationId, nextHash, req.params.id) as { id: string; question_code: string } | undefined;
+      if (dup) {
+        return sendError(res, req, svc, 409, 'DUPLICATE_QUESTION', `Duplicate question detected (${dup.question_code}).`);
+      }
+    }
+
     const nextVersion = Number(existing.version || 1) + 1;
     const now = new Date().toISOString();
 
@@ -247,22 +267,60 @@ export function createQuestionBankRouter(db: DatabaseSync) {
       UPDATE qb_questions SET
         title = COALESCE(?, title),
         description = COALESCE(?, description),
-        expected_answer = COALESCE(?, expected_answer),
-        evaluation_rubric = COALESCE(?, evaluation_rubric),
+        domain = COALESCE(?, domain),
+        job_role = COALESCE(?, job_role),
+        module = COALESCE(?, module),
+        topic = COALESCE(?, topic),
+        subtopic = COALESCE(?, subtopic),
+        technology = COALESCE(?, technology),
+        technology_version = COALESCE(?, technology_version),
         difficulty = COALESCE(?, difficulty),
-        status = COALESCE(?, status),
+        experience_level = COALESCE(?, experience_level),
+        question_type = COALESCE(?, question_type),
+        expected_answer = COALESCE(?, expected_answer),
+        alternative_answers_json = COALESCE(?, alternative_answers_json),
+        evaluation_rubric = COALESCE(?, evaluation_rubric),
         max_marks = COALESCE(?, max_marks),
+        weightage = COALESCE(?, weightage),
+        expected_duration_seconds = COALESCE(?, expected_duration_seconds),
+        priority = COALESCE(?, priority),
+        tags_json = COALESCE(?, tags_json),
+        is_mandatory = COALESCE(?, is_mandatory),
+        is_critical = COALESCE(?, is_critical),
+        code_snippet = COALESCE(?, code_snippet),
+        code_language = COALESCE(?, code_language),
+        status = COALESCE(?, status),
+        content_hash = ?,
         version = ?,
         updated_at = ?
       WHERE id = ? AND organization_id = ?
     `).run(
-      (body.title as string) ?? null,
-      (body.description as string) ?? null,
-      (body.expectedAnswer as string) ?? null,
-      (body.evaluationRubric as string) ?? null,
-      (body.difficulty as string) ?? null,
-      (body.status as string) ?? null,
-      body.maxMarks !== undefined ? Number(body.maxMarks) : null,
+      d.title ?? null,
+      d.description ?? null,
+      d.domain ?? null,
+      d.jobRole ?? null,
+      d.module ?? null,
+      d.topic ?? null,
+      d.subtopic ?? null,
+      d.technology ?? null,
+      d.technologyVersion ?? null,
+      d.difficulty ?? null,
+      d.experienceLevel ?? null,
+      d.questionType ?? null,
+      d.expectedAnswer ?? null,
+      d.alternativeAnswers !== undefined ? JSON.stringify(d.alternativeAnswers) : null,
+      d.evaluationRubric ?? null,
+      d.maxMarks ?? null,
+      d.weightage ?? null,
+      d.expectedDurationSeconds ?? null,
+      d.priority ?? null,
+      d.tags !== undefined ? JSON.stringify(d.tags) : null,
+      d.isMandatory !== undefined ? (d.isMandatory ? 1 : 0) : null,
+      d.isCritical !== undefined ? (d.isCritical ? 1 : 0) : null,
+      d.codeSnippet ?? null,
+      d.codeLanguage ?? null,
+      d.status ?? null,
+      nextHash,
       nextVersion,
       now,
       req.params.id,
@@ -287,6 +345,39 @@ export function createQuestionBankRouter(db: DatabaseSync) {
     });
 
     return sendOk(res, req, svc, { question: updated });
+  });
+
+  router.delete('/:id', (req: GatewayRequest, res) => {
+    const ctx = req.authContext!;
+    if (!hasPermission(ctx.permissions, 'question:write')) {
+      return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing question:write permission');
+    }
+    const existing = db
+      .prepare('SELECT id, question_code FROM qb_questions WHERE id = ? AND organization_id = ? AND deleted_at IS NULL')
+      .get(req.params.id, ctx.organizationId) as { id: string; question_code: string } | undefined;
+    if (!existing) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Question not found');
+
+    const now = new Date().toISOString();
+    db.prepare('UPDATE qb_questions SET deleted_at = ?, updated_at = ? WHERE id = ? AND organization_id = ?').run(
+      now,
+      now,
+      req.params.id,
+      ctx.organizationId,
+    );
+    db.prepare('DELETE FROM qb_question_collection_items WHERE question_id = ?').run(req.params.id);
+
+    appendAuditLog(db, {
+      organizationId: ctx.organizationId,
+      actorId: ctx.userId,
+      actorEmail: ctx.email,
+      action: 'question.soft_deleted',
+      resourceType: 'question',
+      resourceId: req.params.id,
+      correlationId: req.correlationId || 'cor_unknown',
+      metadata: { questionCode: existing.question_code },
+    });
+
+    return sendOk(res, req, svc, { deleted: true, id: req.params.id });
   });
 
   router.post('/:id/favorite', (req: GatewayRequest, res) => {
@@ -440,7 +531,8 @@ export function createQuestionBankRouter(db: DatabaseSync) {
     const ctx = req.authContext!;
     const collections = db
       .prepare(
-        `SELECT c.*, COUNT(ci.question_id) as question_count
+        `SELECT c.*, COUNT(ci.question_id) as question_count,
+                GROUP_CONCAT(ci.question_id) as question_ids_csv
          FROM qb_question_collections c
          LEFT JOIN qb_question_collection_items ci ON ci.collection_id = c.id
          WHERE c.organization_id = ?
@@ -469,7 +561,88 @@ export function createQuestionBankRouter(db: DatabaseSync) {
     const insItem = db.prepare('INSERT OR IGNORE INTO qb_question_collection_items (collection_id, question_id, sort_order) VALUES (?, ?, ?)');
     parsed.data.questionIds.forEach((qid, idx) => insItem.run(id, qid, idx + 1));
 
+    appendAuditLog(db, {
+      organizationId: ctx.organizationId,
+      actorId: ctx.userId,
+      actorEmail: ctx.email,
+      action: 'question_collection.created',
+      resourceType: 'question_collection',
+      resourceId: id,
+      correlationId: req.correlationId || 'cor_unknown',
+      metadata: { name: parsed.data.name, count: parsed.data.questionIds.length },
+    });
+
     return sendOk(res, req, svc, { collectionId: id }, undefined, 201);
+  });
+
+  router.patch('/collections/:id', (req: GatewayRequest, res) => {
+    const ctx = req.authContext!;
+    if (!hasPermission(ctx.permissions, 'question:write')) {
+      return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing question:write permission');
+    }
+    const existing = db
+      .prepare('SELECT id FROM qb_question_collections WHERE id = ? AND organization_id = ?')
+      .get(req.params.id, ctx.organizationId);
+    if (!existing) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Question collection not found');
+
+    const parsed = CreateQuestionCollectionSchema.partial().safeParse(req.body);
+    if (!parsed.success) {
+      return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'Invalid collection update payload', parsed.error.flatten());
+    }
+
+    const d = parsed.data;
+    db.prepare(`
+      UPDATE qb_question_collections SET
+        name = COALESCE(?, name),
+        description = COALESCE(?, description),
+        job_role = COALESCE(?, job_role)
+      WHERE id = ? AND organization_id = ?
+    `).run(d.name ?? null, d.description ?? null, d.jobRole ?? null, req.params.id, ctx.organizationId);
+
+    if (d.questionIds !== undefined) {
+      db.prepare('DELETE FROM qb_question_collection_items WHERE collection_id = ?').run(req.params.id);
+      const insItem = db.prepare('INSERT OR IGNORE INTO qb_question_collection_items (collection_id, question_id, sort_order) VALUES (?, ?, ?)');
+      d.questionIds.forEach((qid, idx) => insItem.run(req.params.id, qid, idx + 1));
+    }
+
+    appendAuditLog(db, {
+      organizationId: ctx.organizationId,
+      actorId: ctx.userId,
+      actorEmail: ctx.email,
+      action: 'question_collection.updated',
+      resourceType: 'question_collection',
+      resourceId: req.params.id,
+      correlationId: req.correlationId || 'cor_unknown',
+    });
+
+    return sendOk(res, req, svc, { updated: true, collectionId: req.params.id });
+  });
+
+  router.delete('/collections/:id', (req: GatewayRequest, res) => {
+    const ctx = req.authContext!;
+    if (!hasPermission(ctx.permissions, 'question:write')) {
+      return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing question:write permission');
+    }
+    const existing = db
+      .prepare('SELECT id, name FROM qb_question_collections WHERE id = ? AND organization_id = ?')
+      .get(req.params.id, ctx.organizationId) as { id: string; name: string } | undefined;
+    if (!existing) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Question collection not found');
+
+    db.prepare('DELETE FROM qb_question_collection_items WHERE collection_id = ?').run(req.params.id);
+    db.prepare('DELETE FROM qb_question_collections WHERE id = ? AND organization_id = ?').run(req.params.id, ctx.organizationId);
+
+    appendAuditLog(db, {
+      organizationId: ctx.organizationId,
+      actorId: ctx.userId,
+      actorEmail: ctx.email,
+      action: 'question_collection.deleted',
+      resourceType: 'question_collection',
+      resourceId: req.params.id,
+      correlationId: req.correlationId || 'cor_unknown',
+      metadata: { name: existing.name },
+    });
+
+    return sendOk(res, req, svc, { deleted: true, id: req.params.id });
   });
 
   return router;

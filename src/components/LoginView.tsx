@@ -1,23 +1,41 @@
 import { useEffect, useState } from 'react';
-import { KeyRound, Mail, ShieldCheck, ArrowRight, CheckCircle2, Building2 } from 'lucide-react';
+import { KeyRound, Mail, ShieldCheck, ArrowRight, Building2, UserCheck } from 'lucide-react';
 import { apiFetch, setInMemoryToken } from '../lib/api';
 import type { AuthUser } from '../types/app';
-
-interface DirectoryAccount {
-  email: string;
-  full_name: string;
-  title: string;
-  role_code: string;
-  organization_name: string;
-}
 
 interface LoginViewProps {
   onAuthenticated: (user: AuthUser) => void;
 }
 
+function slugify(input: string): string {
+  return input
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60);
+}
+
 export function LoginView({ onAuthenticated }: LoginViewProps) {
+  const [checkingSetup, setCheckingSetup] = useState(true);
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [resendConfigured, setResendConfigured] = useState(false);
+
+  // First-run workspace setup state
+  const [setupForm, setSetupForm] = useState({
+    organizationName: '',
+    organizationSlug: '',
+    slugManuallyEdited: false,
+    industry: 'Technology',
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+    adminFullName: '',
+    adminEmail: '',
+    adminTitle: 'Platform Administrator',
+  });
+
+  // Standard OTP login state
   const [step, setStep] = useState<'email' | 'verify'>('email');
-  const [email, setEmail] = useState('interviewer@apexcloud.io');
+  const [email, setEmail] = useState('');
   const [otp, setOtp] = useState('');
   const [totpCode, setTotpCode] = useState('');
   const [mfaRequired, setMfaRequired] = useState(false);
@@ -25,17 +43,45 @@ export function LoginView({ onAuthenticated }: LoginViewProps) {
   const [previewNotice, setPreviewNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [accounts, setAccounts] = useState<DirectoryAccount[]>([]);
-  const [resendConfigured, setResendConfigured] = useState(false);
 
   useEffect(() => {
-    apiFetch<{ accounts: DirectoryAccount[]; resendConfigured: boolean }>('/api/v1/auth/accounts-directory')
+    apiFetch<{ needsSetup: boolean; resendConfigured: boolean }>('/api/v1/auth/bootstrap-status')
       .then((res) => {
-        setAccounts(res.data.accounts);
+        setNeedsSetup(res.data.needsSetup);
         setResendConfigured(res.data.resendConfigured);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => setCheckingSetup(false));
   }, []);
+
+  async function handleBootstrap(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setLoading(true);
+    try {
+      const slug = setupForm.organizationSlug || slugify(setupForm.organizationName);
+      const res = await apiFetch<{ user: AuthUser; sessionToken: string }>('/api/v1/auth/bootstrap', {
+        method: 'POST',
+        body: JSON.stringify({
+          organizationName: setupForm.organizationName.trim(),
+          organizationSlug: slug,
+          industry: setupForm.industry.trim() || 'Technology',
+          timezone: setupForm.timezone.trim() || 'UTC',
+          adminFullName: setupForm.adminFullName.trim(),
+          adminEmail: setupForm.adminEmail.trim(),
+          adminTitle: setupForm.adminTitle.trim() || 'Platform Administrator',
+        }),
+      });
+      if (res.data.sessionToken) {
+        setInMemoryToken(res.data.sessionToken);
+      }
+      onAuthenticated(res.data.user);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Workspace initialization failed');
+    } finally {
+      setLoading(false);
+    }
+  }
 
   async function handleRequestOtp(e: React.FormEvent) {
     e.preventDefault();
@@ -92,32 +138,184 @@ export function LoginView({ onAuthenticated }: LoginViewProps) {
     }
   }
 
+  if (checkingSetup) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-6">
+        <div className="text-sm font-medium text-slate-500 dark:text-slate-400">Initializing TalentGrid...</div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-6">
-      <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
-        {/* Left Auth Card */}
-        <div className="lg:col-span-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 flex flex-col justify-between">
+      <div className={`w-full ${needsSetup ? 'max-w-xl' : 'max-w-md'} bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8`}>
+        <div className="flex items-center gap-3 mb-7">
+          <div className="w-9 h-9 rounded-lg bg-blue-700 text-white font-bold flex items-center justify-center text-sm tracking-tight">
+            TG
+          </div>
           <div>
-            <div className="flex items-center gap-3 mb-8">
-              <div className="w-9 h-9 rounded-lg bg-blue-700 text-white font-bold flex items-center justify-center text-sm tracking-tight">
-                TG
-              </div>
-              <div>
-                <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100 leading-tight">
-                  TalentGrid
-                </h1>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Enterprise Interview &amp; Assessment Platform
-                </p>
-              </div>
-            </div>
+            <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100 leading-tight">
+              TalentGrid
+            </h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Enterprise Interview &amp; Assessment Platform
+            </p>
+          </div>
+        </div>
 
+        {needsSetup ? (
+          <>
+            <h2 className="text-2xl font-bold text-slate-900 dark:text-slate-100 tracking-tight mb-1.5">
+              Initialize Workspace
+            </h2>
+            <p className="text-sm text-slate-600 dark:text-slate-400 mb-6 leading-relaxed">
+              Create your primary tenant organization and Super Admin account to begin managing jobs, candidates, question banks, and interviews.
+            </p>
+
+            {error && (
+              <div className="mb-5 p-3.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs font-medium text-red-700 dark:text-red-300">
+                {error}
+              </div>
+            )}
+
+            <form onSubmit={handleBootstrap} className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Organization Name
+                  </label>
+                  <div className="relative">
+                    <Building2 className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      required
+                      minLength={2}
+                      placeholder="Acme Corporation"
+                      value={setupForm.organizationName}
+                      onChange={(e) => {
+                        const nextName = e.target.value;
+                        setSetupForm((prev) => ({
+                          ...prev,
+                          organizationName: nextName,
+                          organizationSlug: prev.slugManuallyEdited ? prev.organizationSlug : slugify(nextName),
+                        }));
+                      }}
+                      className="w-full pl-9 pr-3 py-2.5 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Workspace Slug
+                  </label>
+                  <input
+                    required
+                    minLength={2}
+                    pattern="[a-z0-9-]+"
+                    placeholder="acme-corp"
+                    value={setupForm.organizationSlug}
+                    onChange={(e) =>
+                      setSetupForm((prev) => ({
+                        ...prev,
+                        organizationSlug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '-'),
+                        slugManuallyEdited: true,
+                      }))
+                    }
+                    className="w-full px-3 py-2.5 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Industry
+                  </label>
+                  <input
+                    required
+                    value={setupForm.industry}
+                    onChange={(e) => setSetupForm({ ...setupForm, industry: e.target.value })}
+                    className="w-full px-3 py-2.5 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Default Timezone
+                  </label>
+                  <input
+                    required
+                    value={setupForm.timezone}
+                    onChange={(e) => setSetupForm({ ...setupForm, timezone: e.target.value })}
+                    className="w-full px-3 py-2.5 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-3.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                      Administrator Full Name
+                    </label>
+                    <div className="relative">
+                      <UserCheck className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        required
+                        minLength={2}
+                        placeholder="Jane Doe"
+                        value={setupForm.adminFullName}
+                        onChange={(e) => setSetupForm({ ...setupForm, adminFullName: e.target.value })}
+                        className="w-full pl-9 pr-3 py-2.5 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                      Title / Role
+                    </label>
+                    <input
+                      value={setupForm.adminTitle}
+                      onChange={(e) => setSetupForm({ ...setupForm, adminTitle: e.target.value })}
+                      className="w-full px-3 py-2.5 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Administrator Email
+                  </label>
+                  <div className="relative">
+                    <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="email"
+                      required
+                      placeholder="admin@company.com"
+                      value={setupForm.adminEmail}
+                      onChange={(e) => setSetupForm({ ...setupForm, adminEmail: e.target.value })}
+                      className="w-full pl-10 pr-4 py-2.5 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full py-2.5 px-4 bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-sm font-semibold rounded-lg flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                <span>{loading ? 'Creating Workspace...' : 'Create Organization & Sign In'}</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            </form>
+          </>
+        ) : (
+          <>
             <h2 className="text-2xl font-bold text-slate-900 dark:text-slate-100 tracking-tight mb-2">
               {step === 'email' ? 'Passwordless Sign In' : 'Verify One-Time Code'}
             </h2>
             <p className="text-sm text-slate-600 dark:text-slate-400 mb-6 leading-relaxed">
               {step === 'email'
-                ? 'Enter your corporate or candidate email to receive a single-use 6-digit verification code via Resend.'
+                ? 'Enter your corporate or candidate email to receive a single-use 6-digit verification code.'
                 : `Enter the 6-digit verification code dispatched to ${email}.`}
             </p>
 
@@ -225,71 +423,15 @@ export function LoginView({ onAuthenticated }: LoginViewProps) {
                 </div>
               </form>
             )}
-          </div>
+          </>
+        )}
 
-          <div className="mt-8 pt-5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span className="flex items-center gap-1.5">
-              <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-              SHA-256 Hashed Single-Use OTP
-            </span>
-            <span>{resendConfigured ? 'Resend Live Delivery' : 'Sandbox Preview Delivery'}</span>
-          </div>
-        </div>
-
-        {/* Right Role Directory for Multi-Tenant RBAC Testing */}
-        <div className="lg:col-span-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 flex flex-col">
-          <div className="flex items-center justify-between mb-4">
-            <div>
-              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                Workspace Account Directory
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Select any role below to inspect RBAC permissions and multi-tenant isolation
-              </p>
-            </div>
-          </div>
-
-          <div className="divide-y divide-slate-200 dark:divide-slate-800 overflow-y-auto max-h-[420px] pr-1">
-            {accounts.map((acc) => {
-              const selected = acc.email === email;
-              return (
-                <button
-                  key={`${acc.email}-${acc.organization_name}`}
-                  type="button"
-                  onClick={() => {
-                    setEmail(acc.email);
-                    setStep('email');
-                    setError(null);
-                  }}
-                  className={`w-full text-left py-3 px-3 rounded-lg transition-colors flex items-center justify-between gap-3 cursor-pointer ${
-                    selected
-                      ? 'bg-blue-50 dark:bg-blue-950/40'
-                      : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
-                  }`}
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                        {acc.full_name}
-                      </span>
-                      <span className="text-xs font-medium text-blue-700 dark:text-blue-400">
-                        {acc.role_code.replace(/_/g, ' ')}
-                      </span>
-                    </div>
-                    <div className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5 flex items-center gap-1.5">
-                      <span className="font-mono">{acc.email}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="inline-flex items-center gap-1">
-                        <Building2 className="w-3 h-3" />
-                        {acc.organization_name}
-                      </span>
-                    </div>
-                  </div>
-                  {selected && <CheckCircle2 className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0" />}
-                </button>
-              );
-            })}
-          </div>
+        <div className="mt-8 pt-5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+          <span className="flex items-center gap-1.5">
+            <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+            SHA-256 Single-Use OTP
+          </span>
+          <span>{resendConfigured ? 'Resend Live Delivery' : 'Sandbox Preview Delivery'}</span>
         </div>
       </div>
     </div>

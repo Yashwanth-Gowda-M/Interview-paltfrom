@@ -2,7 +2,12 @@ import crypto from 'node:crypto';
 import express from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import { getRuntimeConfig } from '../../packages/configuration/index.ts';
-import { CreateInterviewSchema, UpdateInterviewStatusSchema } from '../../packages/validation/index.ts';
+import {
+  CreateInterviewSchema,
+  InterviewTemplateSchema,
+  UpdateInterviewSchema,
+  UpdateInterviewStatusSchema,
+} from '../../packages/validation/index.ts';
 import {
   appendAuditLog,
   sendError,
@@ -71,9 +76,115 @@ export function createInterviewRouter(db: DatabaseSync) {
       panel: panelStmt.all(String(row.id)),
     }));
 
-    const templates = db.prepare('SELECT * FROM int_templates WHERE organization_id = ?').all(ctx.organizationId);
+    const templates = db.prepare('SELECT * FROM int_templates WHERE organization_id = ? ORDER BY created_at DESC').all(ctx.organizationId);
 
     return sendOk(res, req, svc, { interviews: enriched, templates });
+  });
+
+  // Interview Templates CRUD (must be registered before GET /:id)
+  router.get('/templates', (req: GatewayRequest, res) => {
+    const ctx = req.authContext!;
+    const templates = db.prepare('SELECT * FROM int_templates WHERE organization_id = ? ORDER BY created_at DESC').all(ctx.organizationId);
+    return sendOk(res, req, svc, { templates });
+  });
+
+  router.post('/templates', (req: GatewayRequest, res) => {
+    const ctx = req.authContext!;
+    if (!hasPermission(ctx.permissions, 'interview:write')) {
+      return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing interview:write permission');
+    }
+    const parsed = InterviewTemplateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'Invalid interview template payload', parsed.error.flatten());
+    }
+    const d = parsed.data;
+    const id = `tpl_${crypto.randomUUID().slice(0, 8)}`;
+    const now = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO int_templates (id, organization_id, name, job_role, rounds_json, default_duration_minutes, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(id, ctx.organizationId, d.name, d.jobRole, JSON.stringify(d.rounds), d.defaultDurationMinutes, now);
+
+    appendAuditLog(db, {
+      organizationId: ctx.organizationId,
+      actorId: ctx.userId,
+      actorEmail: ctx.email,
+      action: 'interview_template.created',
+      resourceType: 'interview_template',
+      resourceId: id,
+      correlationId: req.correlationId || 'cor_unknown',
+      metadata: { name: d.name, jobRole: d.jobRole },
+    });
+
+    return sendOk(res, req, svc, { template: db.prepare('SELECT * FROM int_templates WHERE id = ?').get(id) }, undefined, 201);
+  });
+
+  router.patch('/templates/:id', (req: GatewayRequest, res) => {
+    const ctx = req.authContext!;
+    if (!hasPermission(ctx.permissions, 'interview:write')) {
+      return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing interview:write permission');
+    }
+    const existing = db
+      .prepare('SELECT id FROM int_templates WHERE id = ? AND organization_id = ?')
+      .get(req.params.id, ctx.organizationId);
+    if (!existing) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Interview template not found');
+
+    const parsed = InterviewTemplateSchema.partial().safeParse(req.body);
+    if (!parsed.success) {
+      return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'Invalid interview template update', parsed.error.flatten());
+    }
+    const d = parsed.data;
+    db.prepare(`
+      UPDATE int_templates SET
+        name = COALESCE(?, name),
+        job_role = COALESCE(?, job_role),
+        rounds_json = COALESCE(?, rounds_json),
+        default_duration_minutes = COALESCE(?, default_duration_minutes)
+      WHERE id = ? AND organization_id = ?
+    `).run(
+      d.name ?? null,
+      d.jobRole ?? null,
+      d.rounds !== undefined ? JSON.stringify(d.rounds) : null,
+      d.defaultDurationMinutes ?? null,
+      req.params.id,
+      ctx.organizationId,
+    );
+
+    appendAuditLog(db, {
+      organizationId: ctx.organizationId,
+      actorId: ctx.userId,
+      actorEmail: ctx.email,
+      action: 'interview_template.updated',
+      resourceType: 'interview_template',
+      resourceId: req.params.id,
+      correlationId: req.correlationId || 'cor_unknown',
+    });
+
+    return sendOk(res, req, svc, { template: db.prepare('SELECT * FROM int_templates WHERE id = ?').get(req.params.id) });
+  });
+
+  router.delete('/templates/:id', (req: GatewayRequest, res) => {
+    const ctx = req.authContext!;
+    if (!hasPermission(ctx.permissions, 'interview:write')) {
+      return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing interview:write permission');
+    }
+    const existing = db
+      .prepare('SELECT id, name FROM int_templates WHERE id = ? AND organization_id = ?')
+      .get(req.params.id, ctx.organizationId) as { id: string; name: string } | undefined;
+    if (!existing) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Interview template not found');
+
+    db.prepare('DELETE FROM int_templates WHERE id = ? AND organization_id = ?').run(req.params.id, ctx.organizationId);
+    appendAuditLog(db, {
+      organizationId: ctx.organizationId,
+      actorId: ctx.userId,
+      actorEmail: ctx.email,
+      action: 'interview_template.deleted',
+      resourceType: 'interview_template',
+      resourceId: req.params.id,
+      correlationId: req.correlationId || 'cor_unknown',
+      metadata: { name: existing.name },
+    });
+    return sendOk(res, req, svc, { deleted: true, id: req.params.id });
   });
 
   router.get('/:id', (req: GatewayRequest, res) => {
@@ -366,6 +477,196 @@ export function createInterviewRouter(db: DatabaseSync) {
     });
 
     return sendOk(res, req, svc, { interview: db.prepare('SELECT * FROM int_interviews WHERE id = ?').get(req.params.id) });
+  });
+
+  router.patch('/:id', (req: GatewayRequest, res) => {
+    const ctx = req.authContext!;
+    if (!hasPermission(ctx.permissions, 'interview:write')) {
+      return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing interview:write permission');
+    }
+
+    const existing = db
+      .prepare('SELECT * FROM int_interviews WHERE id = ? AND organization_id = ?')
+      .get(req.params.id, ctx.organizationId) as Record<string, unknown> | undefined;
+    if (!existing) {
+      return sendError(res, req, svc, 404, 'NOT_FOUND', 'Interview not found');
+    }
+
+    const parsed = UpdateInterviewSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'Invalid interview update payload', parsed.error.flatten());
+    }
+
+    const d = parsed.data;
+    const durationMinutes = d.durationMinutes ?? Number(existing.duration_minutes || 60);
+    const startIso = d.scheduledAtUtc ? new Date(d.scheduledAtUtc).toISOString() : String(existing.scheduled_at_utc);
+    const startMs = new Date(startIso).getTime();
+    if (Number.isNaN(startMs)) {
+      return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'Invalid scheduledAtUtc timestamp');
+    }
+    const endIso = new Date(startMs + durationMinutes * 60 * 1000).toISOString();
+
+    const currentPanel = db
+      .prepare('SELECT user_id FROM int_panels WHERE interview_id = ?')
+      .all(req.params.id) as Array<{ user_id: string }>;
+    const panelIds = d.interviewerIds ?? currentPanel.map((p) => p.user_id);
+
+    for (const interviewerId of panelIds) {
+      const conflict = db
+        .prepare(
+          `SELECT i.interview_code, i.title
+           FROM int_interviews i
+           JOIN int_panels p ON p.interview_id = i.id
+           WHERE i.organization_id = ?
+             AND i.id != ?
+             AND p.user_id = ?
+             AND i.status IN ('Scheduled', 'Waiting', 'In Progress', 'Paused', 'Rescheduled')
+             AND i.scheduled_at_utc < ?
+             AND i.ends_at_utc > ?
+           LIMIT 1`,
+        )
+        .get(ctx.organizationId, req.params.id, interviewerId, endIso, startIso) as
+        | { interview_code: string; title: string }
+        | undefined;
+      if (conflict) {
+        return sendError(
+          res,
+          req,
+          svc,
+          409,
+          'SCHEDULING_CONFLICT',
+          `Interviewer has a conflicting interview (${conflict.interview_code}: ${conflict.title}) during this time slot.`,
+        );
+      }
+    }
+
+    const now = new Date().toISOString();
+    const nextStatus =
+      d.scheduledAtUtc && d.scheduledAtUtc !== String(existing.scheduled_at_utc) && existing.status === 'Scheduled'
+        ? 'Rescheduled'
+        : String(existing.status);
+
+    db.prepare(`
+      UPDATE int_interviews SET
+        title = COALESCE(?, title),
+        candidate_id = COALESCE(?, candidate_id),
+        job_id = COALESCE(?, job_id),
+        round_name = COALESCE(?, round_name),
+        round_order = COALESCE(?, round_order),
+        scheduled_at_utc = ?,
+        ends_at_utc = ?,
+        duration_minutes = ?,
+        timezone = COALESCE(?, timezone),
+        question_collection_id = CASE WHEN ? THEN ? ELSE question_collection_id END,
+        selection_criteria_id = CASE WHEN ? THEN ? ELSE selection_criteria_id END,
+        aggregation_mode = COALESCE(?, aggregation_mode),
+        blind_evaluation = COALESCE(?, blind_evaluation),
+        status = ?,
+        updated_at = ?
+      WHERE id = ? AND organization_id = ?
+    `).run(
+      d.title ?? null,
+      d.candidateId ?? null,
+      d.jobId ?? null,
+      d.roundName ?? null,
+      d.roundOrder ?? null,
+      startIso,
+      endIso,
+      durationMinutes,
+      d.timezone ?? null,
+      d.questionCollectionId !== undefined ? 1 : 0,
+      d.questionCollectionId || null,
+      d.selectionCriteriaId !== undefined ? 1 : 0,
+      d.selectionCriteriaId || null,
+      d.aggregationMode ?? null,
+      d.blindEvaluation !== undefined ? (d.blindEvaluation ? 1 : 0) : null,
+      nextStatus,
+      now,
+      req.params.id,
+      ctx.organizationId,
+    );
+
+    if (d.interviewerIds) {
+      db.prepare('DELETE FROM int_panels WHERE interview_id = ? AND organization_id = ?').run(req.params.id, ctx.organizationId);
+      const insPanel = db.prepare(`
+        INSERT INTO int_panels (id, organization_id, interview_id, user_id, is_lead, weightage, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
+      d.interviewerIds.forEach((uid, idx) => {
+        const isLead = d.leadInterviewerId ? uid === d.leadInterviewerId : idx === 0;
+        insPanel.run(`pan_${crypto.randomUUID().slice(0, 8)}`, ctx.organizationId, req.params.id, uid, isLead ? 1 : 0, 1, now);
+      });
+    }
+
+    appendAuditLog(db, {
+      organizationId: ctx.organizationId,
+      actorId: ctx.userId,
+      actorEmail: ctx.email,
+      action: 'interview.updated',
+      resourceType: 'interview',
+      resourceId: req.params.id,
+      correlationId: req.correlationId || 'cor_unknown',
+      metadata: { title: d.title ?? existing.title, scheduledAtUtc: startIso },
+    });
+
+    return sendOk(res, req, svc, { interview: db.prepare('SELECT * FROM int_interviews WHERE id = ?').get(req.params.id) });
+  });
+
+  router.delete('/:id', (req: GatewayRequest, res) => {
+    const ctx = req.authContext!;
+    if (!hasPermission(ctx.permissions, 'interview:write')) {
+      return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing interview:write permission');
+    }
+
+    const existing = db
+      .prepare('SELECT id, interview_code, title FROM int_interviews WHERE id = ? AND organization_id = ?')
+      .get(req.params.id, ctx.organizationId) as { id: string; interview_code: string; title: string } | undefined;
+    if (!existing) {
+      return sendError(res, req, svc, 404, 'NOT_FOUND', 'Interview not found');
+    }
+
+    db.exec('BEGIN');
+    try {
+      const room = db.prepare('SELECT id FROM mtg_rooms WHERE interview_id = ?').get(req.params.id) as { id: string } | undefined;
+      if (room) {
+        db.prepare('DELETE FROM mtg_participants WHERE room_id = ?').run(room.id);
+        db.prepare('DELETE FROM mtg_events WHERE room_id = ?').run(room.id);
+        db.prepare('DELETE FROM mtg_rooms WHERE id = ?').run(room.id);
+      }
+      db.prepare('DELETE FROM qd_queues WHERE interview_id = ?').run(req.params.id);
+      db.prepare('DELETE FROM qd_events WHERE interview_id = ?').run(req.params.id);
+      db.prepare('DELETE FROM qd_candidate_answers WHERE interview_id = ?').run(req.params.id);
+      db.prepare('DELETE FROM qd_code_submissions WHERE interview_id = ?').run(req.params.id);
+      db.prepare('DELETE FROM qd_chat_messages WHERE interview_id = ?').run(req.params.id);
+      db.prepare('DELETE FROM qd_published_questions WHERE interview_id = ?').run(req.params.id);
+      db.prepare('DELETE FROM asm_evaluation_history WHERE interview_id = ?').run(req.params.id);
+      db.prepare('DELETE FROM asm_question_evaluations WHERE interview_id = ?').run(req.params.id);
+      db.prepare('DELETE FROM asm_interviewer_scorecards WHERE interview_id = ?').run(req.params.id);
+      db.prepare('DELETE FROM eval_interview_results WHERE interview_id = ?').run(req.params.id);
+      db.prepare('DELETE FROM eval_hiring_decisions WHERE interview_id = ?').run(req.params.id);
+      db.prepare('DELETE FROM int_panels WHERE interview_id = ?').run(req.params.id);
+      db.prepare('DELETE FROM int_rounds WHERE interview_id = ?').run(req.params.id);
+      db.prepare('DELETE FROM int_participants WHERE interview_id = ?').run(req.params.id);
+      db.prepare('DELETE FROM int_status_history WHERE interview_id = ?').run(req.params.id);
+      db.prepare('DELETE FROM int_interviews WHERE id = ? AND organization_id = ?').run(req.params.id, ctx.organizationId);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    appendAuditLog(db, {
+      organizationId: ctx.organizationId,
+      actorId: ctx.userId,
+      actorEmail: ctx.email,
+      action: 'interview.deleted',
+      resourceType: 'interview',
+      resourceId: req.params.id,
+      correlationId: req.correlationId || 'cor_unknown',
+      metadata: { interviewCode: existing.interview_code, title: existing.title },
+    });
+
+    return sendOk(res, req, svc, { deleted: true, id: req.params.id });
   });
 
   // Generate RFC 5545 .ics calendar invitation download

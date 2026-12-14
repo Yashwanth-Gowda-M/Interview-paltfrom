@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import express from 'express';
 import type { DatabaseSync } from 'node:sqlite';
-import { getRuntimeConfig, ROLE_PERMISSION_DEFAULTS } from '../../packages/configuration/index.ts';
+import { DEFAULT_GRADING_SCALE, getRuntimeConfig, ROLE_PERMISSION_DEFAULTS } from '../../packages/configuration/index.ts';
 import {
   buildTotpUri,
   generateNumericOtp,
@@ -12,7 +12,13 @@ import {
   verifyOtpHash,
   verifyTotpCode,
 } from '../../packages/security/index.ts';
-import { RequestOtpSchema, SwitchOrgSchema, VerifyOtpSchema } from '../../packages/validation/index.ts';
+import {
+  BootstrapSetupSchema,
+  RequestOtpSchema,
+  SwitchOrgSchema,
+  UpdateProfileSchema,
+  VerifyOtpSchema,
+} from '../../packages/validation/index.ts';
 import {
   appendAuditLog,
   appendSecurityEvent,
@@ -148,19 +154,93 @@ export function createIdentityRouter(db: DatabaseSync) {
     res.json({ service: svc, status: 'healthy', schema: 'identity' });
   });
 
-  // Public list of demo role emails (no secrets/passwords, just discoverability for testing OTP flow)
-  router.get('/accounts-directory', (req: GatewayRequest, res) => {
-    const accounts = db
-      .prepare(
-        `SELECT u.email, u.full_name, u.title, m.role_code, o.name as organization_name
-         FROM identity_users u
-         JOIN org_memberships m ON m.user_id = u.id
-         JOIN org_organizations o ON o.id = m.organization_id
-         WHERE u.is_active = 1
-         ORDER BY o.name ASC, m.role_code ASC`,
-      )
-      .all();
-    return sendOk(res, req, svc, { accounts, resendConfigured: Boolean(getRuntimeConfig().resendApiKey) });
+  // Public check: whether first-time workspace setup is needed
+  router.get('/bootstrap-status', (req: GatewayRequest, res) => {
+    const orgCount = (db.prepare('SELECT COUNT(*) as cnt FROM org_organizations').get() as { cnt: number }).cnt;
+    const userCount = (db.prepare('SELECT COUNT(*) as cnt FROM identity_users').get() as { cnt: number }).cnt;
+    return sendOk(res, req, svc, {
+      needsSetup: orgCount === 0 || userCount === 0,
+      resendConfigured: Boolean(getRuntimeConfig().resendApiKey),
+    });
+  });
+
+  // First-time platform & organization bootstrap (only allowed when database has zero users/orgs)
+  router.post('/bootstrap', (req: GatewayRequest, res) => {
+    const orgCount = (db.prepare('SELECT COUNT(*) as cnt FROM org_organizations').get() as { cnt: number }).cnt;
+    const userCount = (db.prepare('SELECT COUNT(*) as cnt FROM identity_users').get() as { cnt: number }).cnt;
+    if (orgCount > 0 && userCount > 0) {
+      return sendError(res, req, svc, 409, 'ALREADY_BOOTSTRAPPED', 'Platform is already initialized. Sign in with your email OTP.');
+    }
+
+    const parsed = BootstrapSetupSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'Invalid setup payload', parsed.error.flatten());
+    }
+
+    const d = parsed.data;
+    const cfg = getRuntimeConfig();
+    const now = new Date().toISOString();
+    const orgId = `org_${crypto.randomUUID().slice(0, 8)}`;
+    const userId = `usr_${crypto.randomUUID().slice(0, 8)}`;
+    const logoText = d.organizationName
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((w) => w[0]?.toUpperCase() || '')
+      .join('');
+
+    db.exec('BEGIN');
+    try {
+      db.prepare(`
+        INSERT INTO org_organizations (id, name, slug, industry, primary_color, logo_text, timezone, is_active, data_retention_days, created_at, updated_at)
+        VALUES (?, ?, ?, ?, '#1D4ED8', ?, ?, 1, 365, ?, ?)
+      `).run(orgId, d.organizationName, d.organizationSlug, d.industry, logoText || 'ORG', d.timezone, now, now);
+
+      db.prepare(`
+        INSERT INTO org_settings (organization_id, grading_scale_json, blind_panel_evaluation, recording_enabled, otp_expiry_minutes, updated_at)
+        VALUES (?, ?, 0, 0, ?, ?)
+      `).run(orgId, JSON.stringify(DEFAULT_GRADING_SCALE), cfg.otpExpiryMinutes, now);
+
+      db.prepare(`
+        INSERT INTO identity_users (id, email, full_name, title, timezone, is_active, is_super_admin, last_login_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?, ?)
+      `).run(userId, d.adminEmail, d.adminFullName, d.adminTitle, d.timezone, now, now, now);
+
+      db.prepare(`
+        INSERT INTO org_memberships (id, organization_id, user_id, role_code, is_active, created_at)
+        VALUES (?, ?, ?, 'SUPER_ADMIN', 1, ?)
+      `).run(`mem_${crypto.randomUUID().slice(0, 8)}`, orgId, userId, now);
+
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    const rawSessionToken = generateOpaqueToken(32);
+    const tokenHash = hashToken(rawSessionToken);
+    const maxAgeMs = cfg.sessionExpiryHours * 3600 * 1000;
+    const sessionExpiresAt = new Date(Date.now() + maxAgeMs).toISOString();
+    const sessionId = `ses_${crypto.randomUUID()}`;
+
+    db.prepare(`
+      INSERT INTO identity_sessions (id, user_id, active_organization_id, token_hash, user_agent, ip_address, expires_at, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(sessionId, userId, orgId, tokenHash, req.get('user-agent') || '', req.ip || '', sessionExpiresAt, now);
+
+    appendAuditLog(db, {
+      organizationId: orgId,
+      actorId: userId,
+      actorEmail: d.adminEmail,
+      action: 'platform.bootstrapped',
+      resourceType: 'organization',
+      resourceId: orgId,
+      correlationId: req.correlationId || 'cor_unknown',
+      metadata: { organizationName: d.organizationName },
+    });
+
+    setSessionCookie(res, rawSessionToken, maxAgeMs);
+    const authContext = buildAuthContext(db, rawSessionToken);
+    return sendOk(res, req, svc, { user: authContext, sessionToken: rawSessionToken, expiresAt: sessionExpiresAt }, undefined, 201);
   });
 
   router.post('/request-otp', async (req: GatewayRequest, res) => {
@@ -402,6 +482,43 @@ export function createIdentityRouter(db: DatabaseSync) {
       .prepare('SELECT id, status, ip_address, user_agent, failure_reason, created_at FROM identity_login_history WHERE user_id = ? ORDER BY created_at DESC LIMIT 15')
       .all(req.authContext.userId);
     return sendOk(res, req, svc, { user: req.authContext, loginHistory });
+  });
+
+  router.patch('/profile', (req: GatewayRequest, res) => {
+    const ctx = req.authContext;
+    if (!ctx) return sendError(res, req, svc, 401, 'UNAUTHORIZED', 'Authentication required');
+
+    const parsed = UpdateProfileSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'Invalid profile payload', parsed.error.flatten());
+    }
+
+    const d = parsed.data;
+    const now = new Date().toISOString();
+    db.prepare(`
+      UPDATE identity_users SET
+        full_name = COALESCE(?, full_name),
+        title = COALESCE(?, title),
+        timezone = COALESCE(?, timezone),
+        updated_at = ?
+      WHERE id = ?
+    `).run(d.fullName ?? null, d.title ?? null, d.timezone ?? null, now, ctx.userId);
+
+    appendAuditLog(db, {
+      organizationId: ctx.organizationId,
+      actorId: ctx.userId,
+      actorEmail: ctx.email,
+      action: 'auth.profile_updated',
+      resourceType: 'user',
+      resourceId: ctx.userId,
+      correlationId: req.correlationId || 'cor_unknown',
+    });
+
+    const token =
+      req.cookies?.[SESSION_COOKIE_NAME] ||
+      (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : '');
+    const updated = token ? buildAuthContext(db, token) : ctx;
+    return sendOk(res, req, svc, { user: updated });
   });
 
   router.post('/switch-organization', (req: GatewayRequest, res) => {

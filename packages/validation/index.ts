@@ -25,6 +25,22 @@ export const SwitchOrgSchema = z.object({
   organizationId: z.string().min(1),
 });
 
+export const BootstrapSetupSchema = z.object({
+  organizationName: z.string().min(2).max(120),
+  organizationSlug: z.string().min(2).max(80).regex(/^[a-z0-9-]+$/),
+  industry: z.string().min(2).max(80).default('Technology'),
+  timezone: z.string().min(2).max(60).default('UTC'),
+  adminFullName: z.string().min(2).max(120),
+  adminEmail: z.string().email().max(254).transform((v) => v.trim().toLowerCase()),
+  adminTitle: z.string().max(120).default('Platform Administrator'),
+});
+
+export const UpdateProfileSchema = z.object({
+  fullName: z.string().min(2).max(120).optional(),
+  title: z.string().max(120).optional(),
+  timezone: z.string().min(2).max(60).optional(),
+});
+
 export const CreateOrganizationSchema = z.object({
   name: z.string().min(2).max(120),
   slug: z.string().min(2).max(80).regex(/^[a-z0-9-]+$/),
@@ -76,6 +92,10 @@ export const CreateCandidateSchema = z.object({
   retentionDays: z.number().int().min(30).max(3650).default(365),
 });
 
+export const UpdateCandidateSchema = CreateCandidateSchema.partial().extend({
+  finalHiringStatus: z.nativeEnum(HiringDecisionStatus).optional(),
+});
+
 export const CreateJobProfileSchema = z.object({
   jobCode: z.string().min(2).max(40),
   title: z.string().min(2).max(150),
@@ -101,6 +121,8 @@ export const CreateJobProfileSchema = z.object({
   isTemplate: z.boolean().default(false),
   status: z.enum(['Open', 'Draft', 'Paused', 'Closed']).default('Open'),
 });
+
+export const UpdateJobProfileSchema = CreateJobProfileSchema.partial();
 
 export const CreateQuestionSchema = z.object({
   title: z.string().min(3).max(240),
@@ -129,6 +151,8 @@ export const CreateQuestionSchema = z.object({
   codeLanguage: z.string().max(40).optional(),
   status: z.nativeEnum(QuestionStatus).default(QuestionStatus.ACTIVE),
 });
+
+export const UpdateQuestionSchema = CreateQuestionSchema.partial();
 
 export const BulkImportQuestionsSchema = z.object({
   rows: z.array(CreateQuestionSchema).min(1).max(1000),
@@ -159,6 +183,24 @@ export const CreateInterviewSchema = z.object({
   aggregationMode: z.nativeEnum(ScoreAggregationMode).default(ScoreAggregationMode.AVERAGE),
   blindEvaluation: z.boolean().default(false),
   sendInvitation: z.boolean().default(true),
+});
+
+export const UpdateInterviewSchema = CreateInterviewSchema.partial();
+
+export const InterviewTemplateSchema = z.object({
+  name: z.string().min(2).max(140),
+  jobRole: z.string().min(2).max(100),
+  defaultDurationMinutes: z.number().int().min(15).max(240).default(60),
+  rounds: z
+    .array(
+      z.object({
+        name: z.string().min(2).max(80),
+        durationMinutes: z.number().int().min(15).max(240),
+        passingScore: z.number().min(0).max(100),
+        weightage: z.number().min(0).max(100),
+      }),
+    )
+    .min(1),
 });
 
 export const UpdateInterviewStatusSchema = z.object({
@@ -207,9 +249,11 @@ export const SaveQuestionEvaluationSchema = z.object({
   publishedQuestionId: z.string().min(1),
   outcomeType: z.enum([
     'Evaluated',
+    'Partially Answered',
     'Incorrect',
     'Unanswered',
     'Skipped',
+    'Timed Out',
     'Withdrawn',
     'Awaiting Evaluation',
   ]),

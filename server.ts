@@ -3,13 +3,13 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { getDatabase } from './database/runtime-db.ts';
-import { seedEnterpriseDatabase } from './database/seed.ts';
+import { ensureSystemRbacInitialized } from './database/bootstrap.ts';
 import { createApiGateway } from './apps/api-gateway/index.ts';
 import { attachRealtimeWebSocketServer } from './apps/api-gateway/realtime-ws.ts';
 
 async function startServer() {
   const db = getDatabase();
-  seedEnterpriseDatabase(db);
+  ensureSystemRbacInitialized(db);
 
   const rootApp = express();
   const httpServer = http.createServer(rootApp);

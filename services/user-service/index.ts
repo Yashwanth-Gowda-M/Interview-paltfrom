@@ -140,6 +140,90 @@ export function createUserRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { updated: true });
   });
 
+  router.patch('/:userId', (req: GatewayRequest, res) => {
+    const ctx = req.authContext!;
+    if (!hasPermission(ctx.permissions, 'user:write')) {
+      return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing user:write permission');
+    }
+    const { fullName, title, timezone, roleCode, departmentId, isActive } = req.body as {
+      fullName?: string;
+      title?: string;
+      timezone?: string;
+      roleCode?: string;
+      departmentId?: string | null;
+      isActive?: boolean;
+    };
+    const now = new Date().toISOString();
+
+    const membership = db
+      .prepare('SELECT id FROM org_memberships WHERE organization_id = ? AND user_id = ?')
+      .get(ctx.organizationId, req.params.userId);
+    if (!membership) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Member not found in organization');
+
+    if (fullName !== undefined || title !== undefined || timezone !== undefined) {
+      db.prepare(`
+        UPDATE identity_users SET
+          full_name = COALESCE(?, full_name),
+          title = COALESCE(?, title),
+          timezone = COALESCE(?, timezone),
+          updated_at = ?
+        WHERE id = ?
+      `).run(fullName?.trim() || null, title ?? null, timezone ?? null, now, req.params.userId);
+    }
+
+    db.prepare(`
+      UPDATE org_memberships SET
+        role_code = COALESCE(?, role_code),
+        department_id = CASE WHEN ? THEN ? ELSE department_id END,
+        is_active = COALESCE(?, is_active)
+      WHERE organization_id = ? AND user_id = ?
+    `).run(
+      roleCode ?? null,
+      departmentId !== undefined ? 1 : 0,
+      departmentId || null,
+      isActive !== undefined ? (isActive ? 1 : 0) : null,
+      ctx.organizationId,
+      req.params.userId,
+    );
+
+    appendAuditLog(db, {
+      organizationId: ctx.organizationId,
+      actorId: ctx.userId,
+      actorEmail: ctx.email,
+      action: 'user.updated',
+      resourceType: 'user',
+      resourceId: req.params.userId,
+      correlationId: req.correlationId || 'cor_unknown',
+      metadata: { roleCode, isActive },
+    });
+
+    return sendOk(res, req, svc, { updated: true });
+  });
+
+  router.delete('/:userId', (req: GatewayRequest, res) => {
+    const ctx = req.authContext!;
+    if (!hasPermission(ctx.permissions, 'user:write')) {
+      return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing user:write permission');
+    }
+    if (req.params.userId === ctx.userId) {
+      return sendError(res, req, svc, 400, 'SELF_DELETE_BLOCKED', 'You cannot remove your own active membership');
+    }
+    db.prepare('DELETE FROM org_memberships WHERE organization_id = ? AND user_id = ?').run(
+      ctx.organizationId,
+      req.params.userId,
+    );
+    appendAuditLog(db, {
+      organizationId: ctx.organizationId,
+      actorId: ctx.userId,
+      actorEmail: ctx.email,
+      action: 'user.removed_from_org',
+      resourceType: 'user',
+      resourceId: req.params.userId,
+      correlationId: req.correlationId || 'cor_unknown',
+    });
+    return sendOk(res, req, svc, { deleted: true, userId: req.params.userId });
+  });
+
   router.post('/roles', (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'role:write')) {
@@ -174,6 +258,74 @@ export function createUserRouter(db: DatabaseSync) {
     });
 
     return sendOk(res, req, svc, { roleId, code: parsed.data.code }, undefined, 201);
+  });
+
+  router.patch('/roles/:roleId', (req: GatewayRequest, res) => {
+    const ctx = req.authContext!;
+    if (!hasPermission(ctx.permissions, 'role:write')) {
+      return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing role:write permission');
+    }
+    const role = db
+      .prepare('SELECT id, is_system FROM authz_roles WHERE id = ? AND organization_id = ?')
+      .get(req.params.roleId, ctx.organizationId) as { id: string; is_system: number } | undefined;
+    if (!role) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Custom role not found');
+    if (role.is_system) return sendError(res, req, svc, 400, 'SYSTEM_ROLE_IMMUTABLE', 'System roles cannot be deleted');
+
+    const { name, description, permissions } = req.body as {
+      name?: string;
+      description?: string;
+      permissions?: string[];
+    };
+    db.prepare(`
+      UPDATE authz_roles SET
+        name = COALESCE(?, name),
+        description = COALESCE(?, description)
+      WHERE id = ?
+    `).run(name ?? null, description ?? null, role.id);
+
+    if (Array.isArray(permissions)) {
+      db.prepare('DELETE FROM authz_role_permissions WHERE role_id = ?').run(role.id);
+      const insPerm = db.prepare('INSERT OR IGNORE INTO authz_role_permissions (role_id, permission_code) VALUES (?, ?)');
+      for (const perm of permissions) insPerm.run(role.id, perm);
+    }
+
+    appendAuditLog(db, {
+      organizationId: ctx.organizationId,
+      actorId: ctx.userId,
+      actorEmail: ctx.email,
+      action: 'role.updated',
+      resourceType: 'role',
+      resourceId: role.id,
+      correlationId: req.correlationId || 'cor_unknown',
+    });
+
+    return sendOk(res, req, svc, { updated: true, roleId: role.id });
+  });
+
+  router.delete('/roles/:roleId', (req: GatewayRequest, res) => {
+    const ctx = req.authContext!;
+    if (!hasPermission(ctx.permissions, 'role:write')) {
+      return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing role:write permission');
+    }
+    const role = db
+      .prepare('SELECT id, is_system FROM authz_roles WHERE id = ? AND organization_id = ?')
+      .get(req.params.roleId, ctx.organizationId) as { id: string; is_system: number } | undefined;
+    if (!role) return sendError(res, req, svc, 404, 'NOT_FOUND', 'Custom role not found');
+    if (role.is_system) return sendError(res, req, svc, 400, 'SYSTEM_ROLE_IMMUTABLE', 'System roles cannot be deleted');
+
+    db.prepare('DELETE FROM authz_role_permissions WHERE role_id = ?').run(role.id);
+    db.prepare('DELETE FROM authz_roles WHERE id = ?').run(role.id);
+
+    appendAuditLog(db, {
+      organizationId: ctx.organizationId,
+      actorId: ctx.userId,
+      actorEmail: ctx.email,
+      action: 'role.deleted',
+      resourceType: 'role',
+      resourceId: role.id,
+      correlationId: req.correlationId || 'cor_unknown',
+    });
+    return sendOk(res, req, svc, { deleted: true, roleId: role.id });
   });
 
   return router;

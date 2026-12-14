@@ -212,8 +212,32 @@ export function DashboardView({ user, onNavigate }: DashboardViewProps) {
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
               {interviews.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-10 text-center text-sm text-slate-500 dark:text-slate-400">
-                    No interviews scheduled yet in this organization.
+                  <td colSpan={6} className="py-10 px-6 text-center space-y-3">
+                    <div className="text-sm font-medium text-slate-700 dark:text-slate-300">
+                      No interviews scheduled yet in {user.organizationName}.
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2.5">
+                      {(user.isSuperAdmin || user.permissions.includes('job:write')) && (
+                        <button onClick={() => onNavigate('jobs')} className="px-3 py-1.5 border border-slate-300 dark:border-slate-700 text-xs font-semibold rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer">
+                          Create Job Profile
+                        </button>
+                      )}
+                      {(user.isSuperAdmin || user.permissions.includes('candidate:write')) && (
+                        <button onClick={() => onNavigate('candidates')} className="px-3 py-1.5 border border-slate-300 dark:border-slate-700 text-xs font-semibold rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer">
+                          Add Candidate
+                        </button>
+                      )}
+                      {(user.isSuperAdmin || user.permissions.includes('question:write')) && (
+                        <button onClick={() => onNavigate('question-bank')} className="px-3 py-1.5 border border-slate-300 dark:border-slate-700 text-xs font-semibold rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer">
+                          Add Questions
+                        </button>
+                      )}
+                      {(user.isSuperAdmin || user.permissions.includes('interview:write')) && (
+                        <button onClick={() => onNavigate('interviews')} className="px-3 py-1.5 bg-blue-700 text-white text-xs font-semibold rounded-lg hover:bg-blue-800 cursor-pointer">
+                          Schedule Interview
+                        </button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ) : (

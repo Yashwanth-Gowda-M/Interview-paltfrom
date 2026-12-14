@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { getDatabase } from '../database/runtime-db.ts';
+import { ensureSystemRbacInitialized } from '../database/bootstrap.ts';
 import { seedEnterpriseDatabase } from '../database/seed.ts';
 import { createApiGateway } from '../apps/api-gateway/index.ts';
 import { attachRealtimeWebSocketServer } from '../apps/api-gateway/realtime-ws.ts';
@@ -464,5 +465,397 @@ describe('TalentGrid Platform Unit, Security, RBAC, Criteria & E2E Suite', () =>
     });
     expect(audit.status).toBe(200);
     expect(audit.data.logs.length).toBeGreaterThan(0);
+  });
+});
+
+describe('TalentGrid Clean-Boot Workspace Bootstrap & Full CRUD Lifecycle', () => {
+  let cleanBaseUrl = '';
+  let cleanServer: Server;
+  let cleanDbFile = '';
+  let cleanDb: ReturnType<typeof getDatabase>;
+
+  async function cleanReq<T = Record<string, unknown>>(
+    urlPath: string,
+    options: { method?: string; token?: string; body?: unknown } = {},
+  ) {
+    const headers: Record<string, string> = { 'X-Requested-With': 'TalentGrid' };
+    if (options.token) headers.Authorization = `Bearer ${options.token}`;
+    if (options.body !== undefined) headers['Content-Type'] = 'application/json';
+    const res = await fetch(`${cleanBaseUrl}${urlPath}`, {
+      method: options.method || 'GET',
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+    const data = (await res.json()) as { success: boolean; data: T; error?: { code: string; message: string } };
+    return { status: res.status, ...data };
+  }
+
+  beforeAll(async () => {
+    cleanDbFile = path.join(os.tmpdir(), `talentgrid-clean-${Date.now()}.sqlite`);
+    cleanDb = getDatabase(cleanDbFile);
+    ensureSystemRbacInitialized(cleanDb);
+
+    const httpServer = http.createServer();
+    const { broadcastToRoom } = attachRealtimeWebSocketServer(httpServer, cleanDb);
+    const app = createApiGateway(cleanDb, broadcastToRoom);
+    httpServer.on('request', app);
+    cleanServer = httpServer;
+
+    await new Promise<void>((resolve) => {
+      cleanServer.listen(0, '127.0.0.1', () => {
+        const addr = cleanServer.address() as { port: number };
+        cleanBaseUrl = `http://127.0.0.1:${addr.port}`;
+        resolve();
+      });
+    });
+
+    return () => {
+      cleanServer.close();
+      if (fs.existsSync(cleanDbFile)) fs.unlinkSync(cleanDbFile);
+    };
+  });
+
+  it('8. Boots with zero seeded organizations/users and supports single-use workspace bootstrap', async () => {
+    const orgCount = (cleanDb.prepare('SELECT COUNT(*) as cnt FROM org_organizations').get() as { cnt: number }).cnt;
+    const userCount = (cleanDb.prepare('SELECT COUNT(*) as cnt FROM identity_users').get() as { cnt: number }).cnt;
+    expect(orgCount).toBe(0);
+    expect(userCount).toBe(0);
+
+    const statusBefore = await cleanReq<{ needsSetup: boolean }>('/api/v1/auth/bootstrap-status');
+    expect(statusBefore.status).toBe(200);
+    expect(statusBefore.data.needsSetup).toBe(true);
+
+    const boot = await cleanReq<{ sessionToken: string; user: { email: string; isSuperAdmin: boolean; organizationName: string } }>(
+      '/api/v1/auth/bootstrap',
+      {
+        method: 'POST',
+        body: {
+          organizationName: 'Acme Robotics',
+          organizationSlug: 'acme-robotics',
+          industry: 'Robotics',
+          timezone: 'UTC',
+          adminFullName: 'Ada Lovelace',
+          adminEmail: 'ada@acmerobotics.io',
+          adminTitle: 'CTO',
+        },
+      },
+    );
+    expect(boot.status).toBe(201);
+    expect(boot.data.sessionToken).toBeTruthy();
+    expect(boot.data.user.isSuperAdmin).toBe(true);
+    expect(boot.data.user.organizationName).toBe('Acme Robotics');
+
+    const statusAfter = await cleanReq<{ needsSetup: boolean }>('/api/v1/auth/bootstrap-status');
+    expect(statusAfter.status).toBe(200);
+    expect(statusAfter.data.needsSetup).toBe(false);
+
+    const repeatBoot = await cleanReq('/api/v1/auth/bootstrap', {
+      method: 'POST',
+      body: {
+        organizationName: 'Rogue Org',
+        organizationSlug: 'rogue-org',
+        industry: 'Tech',
+        timezone: 'UTC',
+        adminFullName: 'Mallory',
+        adminEmail: 'mallory@rogue.io',
+      },
+    });
+    expect(repeatBoot.status).toBe(409);
+  });
+
+  it('9. Supports full Create, Edit, and Delete CRUD across all platform entities', async () => {
+    // Login as bootstrapped Super Admin via OTP
+    const otpReq = await cleanReq<{ previewOtp: string }>('/api/v1/auth/request-otp', {
+      method: 'POST',
+      body: { email: 'ada@acmerobotics.io' },
+    });
+    expect(otpReq.status).toBe(200);
+    const otpVerify = await cleanReq<{ sessionToken: string; user: { userId: string } }>('/api/v1/auth/verify-otp', {
+      method: 'POST',
+      body: { email: 'ada@acmerobotics.io', otp: otpReq.data.previewOtp },
+    });
+    expect(otpVerify.status).toBe(200);
+    const token = otpVerify.data.sessionToken;
+    const adminId = otpVerify.data.user.userId;
+
+    // Profile PATCH
+    const profRes = await cleanReq<{ user: { fullName: string } }>('/api/v1/auth/profile', {
+      method: 'PATCH',
+      token,
+      body: { fullName: 'Ada Byron Lovelace', title: 'Chief Architect', timezone: 'Europe/London' },
+    });
+    expect(profRes.status).toBe(200);
+    expect(profRes.data.user.fullName).toBe('Ada Byron Lovelace');
+
+    // Department CRUD
+    const deptCreate = await cleanReq<{ department: { id: string } }>('/api/v1/organizations/departments', {
+      method: 'POST',
+      token,
+      body: { name: 'Autonomy Systems', code: 'AUTO' },
+    });
+    expect(deptCreate.status).toBe(201);
+    const deptId = deptCreate.data.department.id;
+
+    const deptEdit = await cleanReq<{ department: { name: string } }>(`/api/v1/organizations/departments/${deptId}`, {
+      method: 'PATCH',
+      token,
+      body: { name: 'Autonomy & Controls', code: 'CTRL' },
+    });
+    expect(deptEdit.status).toBe(200);
+    expect(deptEdit.data.department.name).toBe('Autonomy & Controls');
+
+    // Custom Role CRUD
+    const roleCreate = await cleanReq<{ roleId: string }>('/api/v1/users/roles', {
+      method: 'POST',
+      token,
+      body: { name: 'Panel Lead', code: 'PANEL_LEAD', description: 'Lead panelist', permissions: ['interview:read', 'assessment:write'] },
+    });
+    expect(roleCreate.status).toBe(201);
+    const roleId = roleCreate.data.roleId;
+
+    const roleEdit = await cleanReq(`/api/v1/users/roles/${roleId}`, {
+      method: 'PATCH',
+      token,
+      body: { name: 'Senior Panel Lead', permissions: ['interview:read', 'assessment:write', 'question:read'] },
+    });
+    expect(roleEdit.status).toBe(200);
+
+    const roleDel = await cleanReq(`/api/v1/users/roles/${roleId}`, { method: 'DELETE', token });
+    expect(roleDel.status).toBe(200);
+
+    // Member CRUD + self-delete block
+    const memberCreate = await cleanReq<{ userId: string }>('/api/v1/users', {
+      method: 'POST',
+      token,
+      body: {
+        email: 'engineer@acmerobotics.io',
+        fullName: 'Grace Hopper',
+        roleCode: 'INTERVIEWER',
+        departmentId: deptId,
+        title: 'Staff Engineer',
+      },
+    });
+    expect(memberCreate.status).toBe(201);
+    const memberId = memberCreate.data.userId;
+
+    const memberEdit = await cleanReq(`/api/v1/users/${memberId}`, {
+      method: 'PATCH',
+      token,
+      body: { fullName: 'Rear Admiral Grace Hopper', roleCode: 'HIRING_MANAGER', isActive: true },
+    });
+    expect(memberEdit.status).toBe(200);
+
+    const selfDel = await cleanReq(`/api/v1/users/${adminId}`, { method: 'DELETE', token });
+    expect(selfDel.status).toBe(400);
+
+    // Selection Criteria CRUD
+    const critCreate = await cleanReq<{ criteriaId: string }>('/api/v1/evaluations/criteria', {
+      method: 'POST',
+      token,
+      body: {
+        name: 'Robotics Embedded Bar',
+        jobRole: 'Embedded Engineer',
+        overallPassingScore: 70,
+        minimumEvaluatedQuestions: 2,
+        minimumAssessmentCoveragePct: 50,
+        maxFailedCriticalQuestions: 0,
+        moduleRules: [
+          { moduleName: 'C++', weightage: 60, minimumScore: 65, mandatory: true },
+          { moduleName: 'RTOS', weightage: 40, minimumScore: 60, mandatory: false },
+        ],
+        additionalRules: [],
+      },
+    });
+    expect(critCreate.status).toBe(201);
+    const critId = critCreate.data.criteriaId;
+
+    const critPatch = await cleanReq<{ version: number }>(`/api/v1/evaluations/criteria/${critId}`, {
+      method: 'PATCH',
+      token,
+      body: {
+        name: 'Robotics Embedded Bar v2',
+        jobRole: 'Embedded Engineer',
+        overallPassingScore: 75,
+        minimumEvaluatedQuestions: 3,
+        minimumAssessmentCoveragePct: 60,
+        maxFailedCriticalQuestions: 0,
+        moduleRules: [
+          { moduleName: 'C++', weightage: 50, minimumScore: 70, mandatory: true },
+          { moduleName: 'RTOS', weightage: 50, minimumScore: 65, mandatory: false },
+        ],
+        additionalRules: [],
+      },
+    });
+    expect(critPatch.status).toBe(200);
+    expect(critPatch.data.version).toBe(2);
+
+    // Job Profile CRUD
+    const jobCreate = await cleanReq<{ job: { id: string } }>('/api/v1/jobs', {
+      method: 'POST',
+      token,
+      body: {
+        jobCode: 'ROB-101',
+        title: 'Senior Embedded Robotics Engineer',
+        departmentId: deptId,
+        description: 'Build deterministic flight control loops and RTOS telemetry pipelines.',
+        requiredExperienceYears: 5,
+        mandatorySkills: ['C++', 'RTOS'],
+        optionalSkills: ['ROS2'],
+        overallPassingScore: 75,
+        selectionCriteriaId: critId,
+      },
+    });
+    expect(jobCreate.status).toBe(201);
+    const jobId = jobCreate.data.job.id;
+
+    const jobEdit = await cleanReq<{ job: { title: string; status: string } }>(`/api/v1/jobs/${jobId}`, {
+      method: 'PATCH',
+      token,
+      body: { title: 'Principal Embedded Robotics Engineer', status: 'Paused' },
+    });
+    expect(jobEdit.status).toBe(200);
+    expect(jobEdit.data.job.title).toBe('Principal Embedded Robotics Engineer');
+
+    // Candidate CRUD
+    const candCreate = await cleanReq<{ candidate: { id: string } }>('/api/v1/candidates', {
+      method: 'POST',
+      token,
+      body: {
+        fullName: 'Alan Turing',
+        email: 'alan@candidate.dev',
+        currentDesignation: 'Systems Architect',
+        totalExperienceYears: 7,
+        relevantExperienceYears: 6,
+        appliedJobId: jobId,
+        skills: ['C++', 'RTOS'],
+      },
+    });
+    expect(candCreate.status).toBe(201);
+    const candId = candCreate.data.candidate.id;
+
+    const candEdit = await cleanReq<{ candidate: { current_designation: string } }>(`/api/v1/candidates/${candId}`, {
+      method: 'PATCH',
+      token,
+      body: { currentDesignation: 'Principal Systems Architect', recruiterRemarks: 'Strong systems background' },
+    });
+    expect(candEdit.status).toBe(200);
+    expect(candEdit.data.candidate.current_designation).toBe('Principal Systems Architect');
+
+    // Question & Collection CRUD
+    const qCreate = await cleanReq<{ question: { id: string } }>('/api/v1/questions', {
+      method: 'POST',
+      token,
+      body: {
+        title: 'Explain Priority Inversion in FreeRTOS',
+        description: 'How does priority inheritance mitigate priority inversion across mutexes?',
+        domain: 'Embedded',
+        jobRole: 'Embedded Engineer',
+        module: 'RTOS',
+        topic: 'Scheduling',
+        difficulty: 'Advanced',
+        questionType: 'Conceptual',
+        expectedAnswer: 'Mutex priority inheritance boosts low-priority holder.',
+        evaluationRubric: 'Covers priority inheritance vs ceiling.',
+        maxMarks: 10,
+      },
+    });
+    expect(qCreate.status).toBe(201);
+    const qId = qCreate.data.question.id;
+
+    const qEdit = await cleanReq<{ question: { version: number; max_marks: number } }>(`/api/v1/questions/${qId}`, {
+      method: 'PATCH',
+      token,
+      body: { maxMarks: 15, title: 'Explain Priority Inversion & Ceiling in FreeRTOS' },
+    });
+    expect(qEdit.status).toBe(200);
+    expect(qEdit.data.question.version).toBe(2);
+    expect(qEdit.data.question.max_marks).toBe(15);
+
+    const colCreate = await cleanReq<{ collectionId: string }>('/api/v1/question-collections', {
+      method: 'POST',
+      token,
+      body: { name: 'RTOS Core Set', jobRole: 'Embedded Engineer', questionIds: [qId] },
+    });
+    expect(colCreate.status).toBe(201);
+    const colId = colCreate.data.collectionId;
+
+    const colEdit = await cleanReq(`/api/v1/question-collections/${colId}`, {
+      method: 'PATCH',
+      token,
+      body: { name: 'RTOS Core Set v2', questionIds: [qId] },
+    });
+    expect(colEdit.status).toBe(200);
+
+    // Interview Template & Interview CRUD
+    const tplCreate = await cleanReq<{ template: { id: string } }>('/api/v1/interviews/templates', {
+      method: 'POST',
+      token,
+      body: {
+        name: 'Embedded Loop',
+        jobRole: 'Embedded Engineer',
+        defaultDurationMinutes: 60,
+        rounds: [{ name: 'Firmware Deep Dive', durationMinutes: 60, passingScore: 75, weightage: 100 }],
+      },
+    });
+    expect(tplCreate.status).toBe(201);
+    const tplId = tplCreate.data.template.id;
+
+    const tplEdit = await cleanReq<{ template: { name: string } }>(`/api/v1/interviews/templates/${tplId}`, {
+      method: 'PATCH',
+      token,
+      body: { name: 'Embedded Firmware Loop v2' },
+    });
+    expect(tplEdit.status).toBe(200);
+    expect(tplEdit.data.template.name).toBe('Embedded Firmware Loop v2');
+
+    const startUtc = new Date(Date.now() + 48 * 3600 * 1000).toISOString();
+    const ivCreate = await cleanReq<{ interview: { id: string } }>('/api/v1/interviews', {
+      method: 'POST',
+      token,
+      body: {
+        title: 'Firmware Deep Dive — Alan Turing',
+        candidateId: candId,
+        jobId,
+        roundName: 'Technical Round 1',
+        roundOrder: 1,
+        scheduledAtUtc: startUtc,
+        durationMinutes: 60,
+        timezone: 'UTC',
+        interviewerIds: [memberId],
+        questionCollectionId: colId,
+        selectionCriteriaId: critId,
+      },
+    });
+    expect(ivCreate.status).toBe(201);
+    const ivId = ivCreate.data.interview.id;
+
+    // Reschedule interview via PATCH
+    const ivEdit = await cleanReq<{ interview: { status: string; duration_minutes: number } }>(`/api/v1/interviews/${ivId}`, {
+      method: 'PATCH',
+      token,
+      body: {
+        scheduledAtUtc: new Date(Date.now() + 72 * 3600 * 1000).toISOString(),
+        durationMinutes: 75,
+        interviewerIds: [memberId],
+      },
+    });
+    expect(ivEdit.status).toBe(200);
+    expect(ivEdit.data.interview.status).toBe('Rescheduled');
+    expect(ivEdit.data.interview.duration_minutes).toBe(75);
+
+    // Job delete should be blocked while active interview references it
+    const jobBlockedDel = await cleanReq(`/api/v1/jobs/${jobId}`, { method: 'DELETE', token });
+    expect(jobBlockedDel.status).toBe(409);
+
+    // Clean deletes across all entities
+    expect((await cleanReq(`/api/v1/interviews/${ivId}`, { method: 'DELETE', token })).status).toBe(200);
+    expect((await cleanReq(`/api/v1/interviews/templates/${tplId}`, { method: 'DELETE', token })).status).toBe(200);
+    expect((await cleanReq(`/api/v1/question-collections/${colId}`, { method: 'DELETE', token })).status).toBe(200);
+    expect((await cleanReq(`/api/v1/questions/${qId}`, { method: 'DELETE', token })).status).toBe(200);
+    expect((await cleanReq(`/api/v1/candidates/${candId}`, { method: 'DELETE', token })).status).toBe(200);
+    expect((await cleanReq(`/api/v1/jobs/${jobId}`, { method: 'DELETE', token })).status).toBe(200);
+    expect((await cleanReq(`/api/v1/evaluations/criteria/${critId}`, { method: 'DELETE', token })).status).toBe(200);
+    expect((await cleanReq(`/api/v1/users/${memberId}`, { method: 'DELETE', token })).status).toBe(200);
+    expect((await cleanReq(`/api/v1/organizations/departments/${deptId}`, { method: 'DELETE', token })).status).toBe(200);
   });
 });

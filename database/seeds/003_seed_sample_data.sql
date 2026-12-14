@@ -1,35 +1,13 @@
--- TalentGrid Idempotent Seed Data for PostgreSQL / Supabase
-INSERT INTO organization.organizations (id, name, slug, industry, primary_color, default_timezone, grading_scale_json)
-VALUES
-  (
-    'org_apex',
-    'Apex Cloud Systems',
-    'apex-cloud',
-    'Cloud Infrastructure & DevOps',
-    '#1D4ED8',
-    'UTC',
-    '[{"grade":"A+","minPercentage":90,"label":"Exceptional"},{"grade":"A","minPercentage":80,"label":"Strong"},{"grade":"B","minPercentage":70,"label":"Proficient"},{"grade":"C","minPercentage":60,"label":"Developing"},{"grade":"D","minPercentage":50,"label":"Below Bar"},{"grade":"F","minPercentage":0,"label":"Not Passing"}]'::jsonb
-  ),
-  (
-    'org_meridian',
-    'Meridian FinTech Labs',
-    'meridian-fintech',
-    'Financial Infrastructure',
-    '#0F766E',
-    'America/New_York',
-    '[{"grade":"A+","minPercentage":90,"label":"Exceptional"},{"grade":"A","minPercentage":80,"label":"Strong"},{"grade":"B","minPercentage":70,"label":"Proficient"},{"grade":"C","minPercentage":60,"label":"Developing"},{"grade":"D","minPercentage":50,"label":"Below Bar"},{"grade":"F","minPercentage":0,"label":"Not Passing"}]'::jsonb
-  )
-ON CONFLICT (id) DO NOTHING;
+-- TalentGrid System RBAC Initialization for PostgreSQL / Supabase
+-- Initializes only global system roles. No demo organizations, users, candidates, jobs, or questions are seeded.
 
-INSERT INTO identity.users (id, email, full_name, title, is_super_admin)
+INSERT INTO "authorization".roles (id, organization_id, code, name, description, is_system)
 VALUES
-  ('usr_superadmin', 'superadmin@platform.io', 'Elena Vance', 'Platform Super Administrator', TRUE),
-  ('usr_apex_admin', 'admin@apexcloud.io', 'Marcus Chen', 'VP of Engineering', FALSE),
-  ('usr_apex_hr', 'hr@apexcloud.io', 'Priya Nair', 'Principal Technical Recruiter', FALSE),
-  ('usr_apex_hm', 'hm@apexcloud.io', 'David Alvarez', 'Director of Platform Engineering', FALSE),
-  ('usr_apex_int', 'interviewer@apexcloud.io', 'Sarah Jenkins', 'Staff SRE & Interviewer', FALSE),
-  ('usr_apex_aud', 'auditor@apexcloud.io', 'Hannah Kim', 'Compliance Auditor', FALSE),
-  ('usr_apex_cand', 'maya.patel@candidate.dev', 'Maya Patel', 'Senior DevOps Candidate', FALSE),
-  ('usr_mer_admin', 'admin@meridianfin.io', 'Victor Sterling', 'CTO', FALSE),
-  ('usr_mer_int', 'interviewer@meridianfin.io', 'Nadia Okafor', 'Principal Systems Architect', FALSE)
+  ('role_super_admin', NULL, 'SUPER_ADMIN', 'Super Admin', 'Global platform administrator', TRUE),
+  ('role_org_admin', NULL, 'ORG_ADMIN', 'Organization Admin', 'Full tenant administration', TRUE),
+  ('role_hr', NULL, 'HR_RECRUITER', 'HR / Recruiter', 'Candidate & scheduling operations', TRUE),
+  ('role_hm', NULL, 'HIRING_MANAGER', 'Hiring Manager', 'Criteria & final hiring decisions', TRUE),
+  ('role_interviewer', NULL, 'INTERVIEWER', 'Interviewer', 'Conducts live interviews & grading', TRUE),
+  ('role_candidate', NULL, 'CANDIDATE', 'Candidate', 'Joins live interview rooms', TRUE),
+  ('role_auditor', NULL, 'AUDITOR', 'Auditor', 'Read-only compliance & audit review', TRUE)
 ON CONFLICT (id) DO NOTHING;

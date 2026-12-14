@@ -203,6 +203,50 @@ export function createOrganizationRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { department: db.prepare('SELECT * FROM org_departments WHERE id = ?').get(id) }, undefined, 201);
   });
 
+  router.patch('/departments/:id', (req: GatewayRequest, res) => {
+    const ctx = req.authContext!;
+    if (!hasPermission(ctx.permissions, 'org:write')) {
+      return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing org:write permission');
+    }
+    const { name, code } = req.body as { name?: string; code?: string };
+    db.prepare(`
+      UPDATE org_departments SET
+        name = COALESCE(?, name),
+        code = COALESCE(?, code)
+      WHERE id = ? AND organization_id = ?
+    `).run(name?.trim() || null, code?.trim().toUpperCase() || null, req.params.id, ctx.organizationId);
+
+    appendAuditLog(db, {
+      organizationId: ctx.organizationId,
+      actorId: ctx.userId,
+      actorEmail: ctx.email,
+      action: 'department.updated',
+      resourceType: 'department',
+      resourceId: req.params.id,
+      correlationId: req.correlationId || 'cor_unknown',
+    });
+
+    return sendOk(res, req, svc, { department: db.prepare('SELECT * FROM org_departments WHERE id = ?').get(req.params.id) });
+  });
+
+  router.delete('/departments/:id', (req: GatewayRequest, res) => {
+    const ctx = req.authContext!;
+    if (!hasPermission(ctx.permissions, 'org:write')) {
+      return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing org:write permission');
+    }
+    db.prepare('DELETE FROM org_departments WHERE id = ? AND organization_id = ?').run(req.params.id, ctx.organizationId);
+    appendAuditLog(db, {
+      organizationId: ctx.organizationId,
+      actorId: ctx.userId,
+      actorEmail: ctx.email,
+      action: 'department.deleted',
+      resourceType: 'department',
+      resourceId: req.params.id,
+      correlationId: req.correlationId || 'cor_unknown',
+    });
+    return sendOk(res, req, svc, { deleted: true, id: req.params.id });
+  });
+
   router.put('/settings/grading-scale', (req: GatewayRequest, res) => {
     const ctx = req.authContext!;
     if (!hasPermission(ctx.permissions, 'org:write')) {

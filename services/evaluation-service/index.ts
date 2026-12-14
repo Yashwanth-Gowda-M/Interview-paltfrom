@@ -405,6 +405,131 @@ export function createEvaluationRouter(db: DatabaseSync) {
     return sendOk(res, req, svc, { criteriaId: id }, undefined, 201);
   });
 
+  // Update Selection Criteria (creates new version and validates 100% module weightages)
+  router.patch('/criteria/:id', (req: GatewayRequest, res) => {
+    const ctx = req.authContext!;
+    if (!hasPermission(ctx.permissions, 'criteria:write')) {
+      return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing criteria:write permission');
+    }
+
+    const existing = db
+      .prepare('SELECT * FROM eval_selection_criteria WHERE id = ? AND organization_id = ?')
+      .get(req.params.id, ctx.organizationId) as { id: string; current_version: number } | undefined;
+    if (!existing) {
+      return sendError(res, req, svc, 404, 'NOT_FOUND', 'Selection criteria not found');
+    }
+
+    const parsed = CreateSelectionCriteriaSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return sendError(res, req, svc, 400, 'VALIDATION_ERROR', 'Invalid selection criteria', parsed.error.flatten());
+    }
+
+    const d = parsed.data;
+    const totalWeight = d.moduleRules.reduce((s, m) => s + m.weightage, 0);
+    if (Math.abs(totalWeight - 100) > 0.01) {
+      return sendError(
+        res,
+        req,
+        svc,
+        400,
+        'INVALID_WEIGHTAGE_SUM',
+        `Configured module weightages must total 100% (currently ${totalWeight}%).`,
+      );
+    }
+
+    const nextVersion = Number(existing.current_version || 1) + 1;
+    const now = new Date().toISOString();
+
+    db.prepare(`
+      UPDATE eval_selection_criteria SET
+        name = ?,
+        job_role = ?,
+        overall_passing_score = ?,
+        minimum_evaluated_questions = ?,
+        minimum_assessment_coverage_pct = ?,
+        max_failed_critical_questions = ?,
+        skipped_denominator_policy = ?,
+        current_version = ?,
+        updated_at = ?
+      WHERE id = ? AND organization_id = ?
+    `).run(
+      d.name,
+      d.jobRole,
+      d.overallPassingScore,
+      d.minimumEvaluatedQuestions,
+      d.minimumAssessmentCoveragePct,
+      d.maxFailedCriticalQuestions,
+      d.skippedDenominatorPolicy,
+      nextVersion,
+      now,
+      existing.id,
+      ctx.organizationId,
+    );
+
+    db.prepare(`
+      INSERT INTO eval_selection_rules (id, criteria_id, version, module_rules_json, additional_rules_json)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(`rul_${crypto.randomUUID().slice(0, 8)}`, existing.id, nextVersion, JSON.stringify(d.moduleRules), JSON.stringify(d.additionalRules));
+
+    db.prepare(`
+      INSERT INTO eval_criteria_versions (id, criteria_id, version, snapshot_json, created_by, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(`cver_${crypto.randomUUID().slice(0, 8)}`, existing.id, nextVersion, JSON.stringify(d), ctx.userId, now);
+
+    appendAuditLog(db, {
+      organizationId: ctx.organizationId,
+      actorId: ctx.userId,
+      actorEmail: ctx.email,
+      action: 'selection_criteria.updated',
+      resourceType: 'selection_criteria',
+      resourceId: existing.id,
+      correlationId: req.correlationId || 'cor_unknown',
+      metadata: { name: d.name, version: nextVersion },
+    });
+
+    return sendOk(res, req, svc, { criteriaId: existing.id, version: nextVersion });
+  });
+
+  // Delete Selection Criteria
+  router.delete('/criteria/:id', (req: GatewayRequest, res) => {
+    const ctx = req.authContext!;
+    if (!hasPermission(ctx.permissions, 'criteria:write')) {
+      return sendError(res, req, svc, 403, 'FORBIDDEN', 'Missing criteria:write permission');
+    }
+
+    const existing = db
+      .prepare('SELECT id, name FROM eval_selection_criteria WHERE id = ? AND organization_id = ?')
+      .get(req.params.id, ctx.organizationId) as { id: string; name: string } | undefined;
+    if (!existing) {
+      return sendError(res, req, svc, 404, 'NOT_FOUND', 'Selection criteria not found');
+    }
+
+    db.prepare('UPDATE job_profiles SET selection_criteria_id = NULL WHERE selection_criteria_id = ? AND organization_id = ?').run(
+      existing.id,
+      ctx.organizationId,
+    );
+    db.prepare('UPDATE int_interviews SET selection_criteria_id = NULL WHERE selection_criteria_id = ? AND organization_id = ?').run(
+      existing.id,
+      ctx.organizationId,
+    );
+    db.prepare('DELETE FROM eval_selection_rules WHERE criteria_id = ?').run(existing.id);
+    db.prepare('DELETE FROM eval_criteria_versions WHERE criteria_id = ?').run(existing.id);
+    db.prepare('DELETE FROM eval_selection_criteria WHERE id = ? AND organization_id = ?').run(existing.id, ctx.organizationId);
+
+    appendAuditLog(db, {
+      organizationId: ctx.organizationId,
+      actorId: ctx.userId,
+      actorEmail: ctx.email,
+      action: 'selection_criteria.deleted',
+      resourceType: 'selection_criteria',
+      resourceId: existing.id,
+      correlationId: req.correlationId || 'cor_unknown',
+      metadata: { name: existing.name },
+    });
+
+    return sendOk(res, req, svc, { deleted: true, id: existing.id });
+  });
+
   // Run deterministic Selection Criteria Engine on an interview
   router.post('/:interviewId/run', (req: GatewayRequest, res) => {
     const ctx = req.authContext!;

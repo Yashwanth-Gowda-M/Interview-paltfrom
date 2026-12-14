@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import * as XLSX from 'xlsx';
-import { Plus, Upload, Download, Star, Search, Layers, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Plus, Upload, Download, Star, Search, Layers, ChevronLeft, ChevronRight, Pencil, Trash2 } from 'lucide-react';
 import { apiFetch, downloadAuthorizedFile } from '../lib/api';
 import type { AuthUser } from '../types/app';
 
@@ -27,6 +27,33 @@ const QUESTION_TYPES = [
 ];
 
 const DIFFICULTIES = ['Beginner', 'Intermediate', 'Advanced', 'Expert'];
+const PRIORITIES = ['Low', 'Medium', 'High', 'Critical'];
+const QUESTION_STATUSES = ['Draft', 'In Review', 'Approved', 'Active', 'Archived', 'Deprecated'];
+
+const EMPTY_QUESTION_FORM = {
+  title: '',
+  description: '',
+  domain: 'Information Technology',
+  jobRole: '',
+  module: '',
+  topic: '',
+  subtopic: 'General',
+  technology: 'General',
+  difficulty: 'Intermediate',
+  experienceLevel: 'Mid-Senior',
+  questionType: 'Conceptual',
+  expectedAnswer: '',
+  evaluationRubric: '',
+  maxMarks: 10,
+  expectedDurationSeconds: 300,
+  priority: 'Medium',
+  tags: '',
+  isMandatory: false,
+  isCritical: false,
+  codeSnippet: '',
+  codeLanguage: 'plaintext',
+  status: 'Active',
+};
 
 export function QuestionBankView({ user, toast, mode = 'questions' }: { user: AuthUser; toast: ToastFn; mode?: 'questions' | 'collections' }) {
   const [questions, setQuestions] = useState<Array<Record<string, unknown>>>([]);
@@ -56,35 +83,22 @@ export function QuestionBankView({ user, toast, mode = 'questions' }: { user: Au
   const [page, setPage] = useState(1);
   const [meta, setMeta] = useState<{ total: number; totalPages: number }>({ total: 0, totalPages: 1 });
   const [selectedQ, setSelectedQ] = useState<Record<string, unknown> | null>(null);
-  const [showCreate, setShowCreate] = useState(false);
+
+  const [showQuestionModal, setShowQuestionModal] = useState(false);
+  const [editingQuestionId, setEditingQuestionId] = useState<string | null>(null);
+  const [confirmDeleteQId, setConfirmDeleteQId] = useState<string | null>(null);
+  const [form, setForm] = useState({ ...EMPTY_QUESTION_FORM });
+
   const [showImport, setShowImport] = useState(false);
-  const [showColModal, setShowColModal] = useState(false);
   const [importRows, setImportRows] = useState<Array<Record<string, unknown>>>([]);
   const [importSummary, setImportSummary] = useState<{ total: number; inserted: number; duplicates: number; failed: number } | null>(null);
 
-  const [form, setForm] = useState({
-    title: '',
-    description: '',
-    domain: 'Information Technology',
-    jobRole: 'DevOps Engineer',
-    module: 'Kubernetes',
-    topic: 'Networking',
-    subtopic: 'CNI',
-    difficulty: 'Intermediate',
-    questionType: 'Troubleshooting',
-    expectedAnswer: '',
-    evaluationRubric: '',
-    maxMarks: 10,
-    expectedDurationSeconds: 300,
-    priority: 'High',
-    tags: 'kubernetes, networking',
-    isMandatory: false,
-    isCritical: false,
-    codeSnippet: '',
-    codeLanguage: 'yaml',
-  });
+  const [showColModal, setShowColModal] = useState(false);
+  const [editingColId, setEditingColId] = useState<string | null>(null);
+  const [confirmDeleteColId, setConfirmDeleteColId] = useState<string | null>(null);
+  const [colForm, setColForm] = useState({ name: '', description: '', jobRole: '', questionIds: [] as string[] });
 
-  const [colForm, setColForm] = useState({ name: '', description: '', jobRole: 'DevOps Engineer', questionIds: [] as string[] });
+  const canWrite = user.isSuperAdmin || user.permissions.includes('question:write');
 
   const loadFacets = () => {
     const qs = new URLSearchParams();
@@ -135,24 +149,77 @@ export function QuestionBankView({ user, toast, mode = 'questions' }: { user: Au
     loadCollections();
   }, [page, user.organizationId]);
 
-  async function handleCreateQuestion(e: React.FormEvent) {
+  function openCreateQuestion() {
+    setEditingQuestionId(null);
+    setForm({ ...EMPTY_QUESTION_FORM });
+    setShowQuestionModal(true);
+  }
+
+  function openEditQuestion(q: Record<string, unknown>) {
+    const tagsArr = JSON.parse(String(q.tags_json || '[]')) as string[];
+    setEditingQuestionId(String(q.id));
+    setForm({
+      title: String(q.title || ''),
+      description: String(q.description || ''),
+      domain: String(q.domain || 'Information Technology'),
+      jobRole: String(q.job_role || ''),
+      module: String(q.module || ''),
+      topic: String(q.topic || ''),
+      subtopic: String(q.subtopic || 'General'),
+      technology: String(q.technology || 'General'),
+      difficulty: String(q.difficulty || 'Intermediate'),
+      experienceLevel: String(q.experience_level || 'Mid-Senior'),
+      questionType: String(q.question_type || 'Conceptual'),
+      expectedAnswer: String(q.expected_answer || ''),
+      evaluationRubric: String(q.evaluation_rubric || ''),
+      maxMarks: Number(q.max_marks || 10),
+      expectedDurationSeconds: Number(q.expected_duration_seconds || 300),
+      priority: String(q.priority || 'Medium'),
+      tags: tagsArr.join(', '),
+      isMandatory: Boolean(q.is_mandatory),
+      isCritical: Boolean(q.is_critical),
+      codeSnippet: String(q.code_snippet || ''),
+      codeLanguage: String(q.code_language || 'plaintext'),
+      status: String(q.status || 'Active'),
+    });
+    setSelectedQ(null);
+    setShowQuestionModal(true);
+  }
+
+  async function handleSaveQuestion(e: React.FormEvent) {
     e.preventDefault();
+    const payload = {
+      ...form,
+      maxMarks: Number(form.maxMarks),
+      expectedDurationSeconds: Number(form.expectedDurationSeconds),
+      tags: form.tags.split(',').map((t) => t.trim()).filter(Boolean),
+    };
     try {
-      await apiFetch('/api/v1/questions', {
-        method: 'POST',
-        body: JSON.stringify({
-          ...form,
-          maxMarks: Number(form.maxMarks),
-          expectedDurationSeconds: Number(form.expectedDurationSeconds),
-          tags: form.tags.split(',').map((t) => t.trim()).filter(Boolean),
-        }),
-      });
-      toast('success', 'Question added to centralized bank', form.title);
-      setShowCreate(false);
+      if (editingQuestionId) {
+        await apiFetch(`/api/v1/questions/${editingQuestionId}`, { method: 'PATCH', body: JSON.stringify(payload) });
+        toast('success', 'Question updated (new version recorded)', form.title);
+      } else {
+        await apiFetch('/api/v1/questions', { method: 'POST', body: JSON.stringify(payload) });
+        toast('success', 'Question added to centralized bank', form.title);
+      }
+      setShowQuestionModal(false);
       loadFacets();
-      loadQuestions(1);
+      loadQuestions(editingQuestionId ? page : 1);
     } catch (err) {
-      toast('error', 'Failed to create question', err instanceof Error ? err.message : undefined);
+      toast('error', editingQuestionId ? 'Failed to update question' : 'Failed to create question', err instanceof Error ? err.message : undefined);
+    }
+  }
+
+  async function handleDeleteQuestion(id: string) {
+    try {
+      await apiFetch(`/api/v1/questions/${id}`, { method: 'DELETE' });
+      toast('success', 'Question deleted');
+      setSelectedQ(null);
+      setConfirmDeleteQId(null);
+      loadFacets();
+      loadQuestions(page);
+    } catch (err) {
+      toast('error', 'Failed to delete question', err instanceof Error ? err.message : undefined);
     }
   }
 
@@ -196,7 +263,7 @@ export function QuestionBankView({ user, toast, mode = 'questions' }: { user: Au
         title: String(r.title || ''),
         description: String(r.description || ''),
         domain: String(r.domain || 'Information Technology'),
-        jobRole: String(r.jobRole || 'DevOps Engineer'),
+        jobRole: String(r.jobRole || 'General'),
         module: String(r.module || 'General'),
         topic: String(r.topic || 'General'),
         subtopic: String(r.subtopic || 'General'),
@@ -215,7 +282,6 @@ export function QuestionBankView({ user, toast, mode = 'questions' }: { user: Au
 
   async function executeBatchImport() {
     if (importRows.length === 0) return;
-    // Process in chunks of 500 to handle 10,000+ rows cleanly without huge payloads
     let totalIns = 0;
     let totalDup = 0;
     let totalFail = 0;
@@ -239,19 +305,54 @@ export function QuestionBankView({ user, toast, mode = 'questions' }: { user: Au
     }
   }
 
-  async function handleCreateCollection(e: React.FormEvent) {
+  function openCreateCollection() {
+    setEditingColId(null);
+    setColForm({ name: '', description: '', jobRole: '', questionIds: [] });
+    setShowColModal(true);
+  }
+
+  function openEditCollection(c: Record<string, unknown>) {
+    setEditingColId(String(c.id));
+    setColForm({
+      name: String(c.name || ''),
+      description: String(c.description || ''),
+      jobRole: String(c.job_role || ''),
+      questionIds: String(c.question_ids_csv || '').split(',').filter(Boolean),
+    });
+    setShowColModal(true);
+  }
+
+  async function handleSaveCollection(e: React.FormEvent) {
     e.preventDefault();
     try {
-      await apiFetch('/api/v1/question-collections', {
-        method: 'POST',
-        body: JSON.stringify(colForm),
-      });
-      toast('success', 'Question collection created', colForm.name);
+      if (editingColId) {
+        await apiFetch(`/api/v1/question-collections/${editingColId}`, {
+          method: 'PATCH',
+          body: JSON.stringify(colForm),
+        });
+        toast('success', 'Question collection updated', colForm.name);
+      } else {
+        await apiFetch('/api/v1/question-collections', {
+          method: 'POST',
+          body: JSON.stringify(colForm),
+        });
+        toast('success', 'Question collection created', colForm.name);
+      }
       setShowColModal(false);
-      setColForm({ name: '', description: '', jobRole: 'DevOps Engineer', questionIds: [] });
       loadCollections();
     } catch (err) {
-      toast('error', 'Failed to create collection', err instanceof Error ? err.message : undefined);
+      toast('error', 'Failed to save collection', err instanceof Error ? err.message : undefined);
+    }
+  }
+
+  async function handleDeleteCollection(id: string) {
+    try {
+      await apiFetch(`/api/v1/question-collections/${id}`, { method: 'DELETE' });
+      toast('success', 'Question collection deleted');
+      setConfirmDeleteColId(null);
+      loadCollections();
+    } catch (err) {
+      toast('error', 'Delete collection failed', err instanceof Error ? err.message : undefined);
     }
   }
 
@@ -265,51 +366,91 @@ export function QuestionBankView({ user, toast, mode = 'questions' }: { user: Au
               Reusable, curated interview question sets bound to job roles and interview schedules
             </p>
           </div>
-          {user.permissions.includes('question:write') && (
-            <button onClick={() => setShowColModal(true)} className="px-4 py-2 bg-blue-700 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer">
+          {canWrite && (
+            <button onClick={openCreateCollection} className="px-4 py-2 bg-blue-700 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer">
               <Layers className="w-3.5 h-3.5" /> New Collection
             </button>
           )}
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {collections.map((c) => (
-            <div key={String(c.id)} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-              <div className="text-xs font-mono text-slate-500">{String(c.job_role || 'Multi-Role')} · {String(c.question_count)} questions</div>
-              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 mt-1">{String(c.name)}</h3>
-              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5">{String(c.description || '')}</p>
-            </div>
-          ))}
-        </div>
+        {collections.length === 0 ? (
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-10 text-center space-y-3">
+            <p className="text-sm text-slate-600 dark:text-slate-300">No question collections created yet.</p>
+            {canWrite && (
+              <button onClick={openCreateCollection} className="px-4 py-2 bg-blue-700 text-white text-xs font-semibold rounded-lg cursor-pointer">
+                Create First Collection
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {collections.map((c) => {
+              const cid = String(c.id);
+              const confirming = confirmDeleteColId === cid;
+              return (
+                <div key={cid} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-mono text-slate-500">{String(c.job_role || 'Multi-Role')} · {String(c.question_count)} questions</div>
+                      <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 mt-1">{String(c.name)}</h3>
+                    </div>
+                    {canWrite && (
+                      <div className="flex items-center gap-2.5 text-xs shrink-0">
+                        <button onClick={() => openEditCollection(c)} className="font-semibold text-blue-700 dark:text-blue-400 hover:underline inline-flex items-center gap-1 cursor-pointer">
+                          <Pencil className="w-3 h-3" /> Edit
+                        </button>
+                        {confirming ? (
+                          <span className="inline-flex items-center gap-1.5">
+                            <button onClick={() => handleDeleteCollection(cid)} className="font-semibold text-red-700 dark:text-red-400 hover:underline cursor-pointer">Confirm</button>
+                            <button onClick={() => setConfirmDeleteColId(null)} className="text-slate-500 hover:underline cursor-pointer">Cancel</button>
+                          </span>
+                        ) : (
+                          <button onClick={() => setConfirmDeleteColId(cid)} className="font-semibold text-red-700 dark:text-red-400 hover:underline inline-flex items-center gap-1 cursor-pointer">
+                            <Trash2 className="w-3 h-3" /> Delete
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-300">{String(c.description || '')}</p>
+                </div>
+              );
+            })}
+          </div>
+        )}
 
         {showColModal && (
           <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-            <form onSubmit={handleCreateCollection} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 w-full max-w-lg space-y-4 max-h-[85vh] overflow-y-auto">
-              <h3 className="text-lg font-bold">Create Question Collection</h3>
+            <form onSubmit={handleSaveCollection} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 w-full max-w-lg space-y-4 max-h-[85vh] overflow-y-auto">
+              <h3 className="text-lg font-bold">{editingColId ? 'Edit Question Collection' : 'Create Question Collection'}</h3>
               <input required placeholder="Collection Name" value={colForm.name} onChange={(e) => setColForm({ ...colForm, name: e.target.value })} className="w-full px-3 py-2 text-sm border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950" />
               <input placeholder="Target Job Role" value={colForm.jobRole} onChange={(e) => setColForm({ ...colForm, jobRole: e.target.value })} className="w-full px-3 py-2 text-sm border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950" />
               <textarea placeholder="Description" value={colForm.description} onChange={(e) => setColForm({ ...colForm, description: e.target.value })} className="w-full px-3 py-2 text-sm border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950" />
               <div className="border border-slate-200 dark:border-slate-800 rounded-lg p-3 max-h-48 overflow-y-auto space-y-1.5">
-                {questions.map((q) => {
-                  const id = String(q.id);
-                  const checked = colForm.questionIds.includes(id);
-                  return (
-                    <label key={id} className="flex items-center gap-2 text-xs cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() =>
-                          setColForm({
-                            ...colForm,
-                            questionIds: checked ? colForm.questionIds.filter((x) => x !== id) : [...colForm.questionIds, id],
-                          })
-                        }
-                      />
-                      <span className="font-mono text-slate-500">{String(q.module)}</span>
-                      <span className="truncate">{String(q.title)}</span>
-                    </label>
-                  );
-                })}
+                {questions.length === 0 ? (
+                  <div className="text-xs text-slate-500">Add questions to your Question Bank first to include them here.</div>
+                ) : (
+                  questions.map((q) => {
+                    const id = String(q.id);
+                    const checked = colForm.questionIds.includes(id);
+                    return (
+                      <label key={id} className="flex items-center gap-2 text-xs cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setColForm({
+                              ...colForm,
+                              questionIds: checked ? colForm.questionIds.filter((x) => x !== id) : [...colForm.questionIds, id],
+                            })
+                          }
+                        />
+                        <span className="font-mono text-slate-500">{String(q.module)}</span>
+                        <span className="truncate">{String(q.title)}</span>
+                      </label>
+                    );
+                  })
+                )}
               </div>
               <div className="flex justify-end gap-2">
                 <button type="button" onClick={() => setShowColModal(false)} className="px-4 py-2 text-xs font-semibold border border-slate-300 dark:border-slate-700 rounded-lg cursor-pointer">Cancel</button>
@@ -338,7 +479,7 @@ export function QuestionBankView({ user, toast, mode = 'questions' }: { user: Au
           >
             <Download className="w-3.5 h-3.5" /> Export XLSX
           </button>
-          {user.permissions.includes('question:import') && (
+          {(user.isSuperAdmin || user.permissions.includes('question:import')) && (
             <button
               onClick={() => setShowImport(true)}
               className="px-3.5 py-2 border border-slate-300 dark:border-slate-700 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
@@ -346,9 +487,9 @@ export function QuestionBankView({ user, toast, mode = 'questions' }: { user: Au
               <Upload className="w-3.5 h-3.5" /> Bulk Import (CSV/XLSX/JSON)
             </button>
           )}
-          {user.permissions.includes('question:write') && (
+          {canWrite && (
             <button
-              onClick={() => setShowCreate(true)}
+              onClick={openCreateQuestion}
               className="px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" /> New Question
@@ -445,35 +586,64 @@ export function QuestionBankView({ user, toast, mode = 'questions' }: { user: Au
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
-              {questions.map((q) => (
-                <tr key={String(q.id)} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                  <td className="py-3.5 px-4 font-mono text-xs text-slate-500 tabular-nums whitespace-nowrap">{String(q.question_code)}</td>
-                  <td className="py-3.5 px-4">
-                    <button onClick={() => setSelectedQ(q)} className="text-left font-semibold text-slate-900 dark:text-slate-100 hover:text-blue-700 dark:hover:text-blue-400 cursor-pointer">
-                      {String(q.title)}
-                    </button>
-                    <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      {String(q.domain)} · {String(q.job_role)} · {String(q.module)} · {String(q.topic)}
-                      {q.is_critical ? ' · Critical' : ''}
-                    </div>
-                  </td>
-                  <td className="py-3.5 px-4 text-xs text-slate-700 dark:text-slate-300">
-                    <div>{String(q.question_type)}</div>
-                    <div className="text-slate-500">{String(q.difficulty)} · {String(q.priority)}</div>
-                  </td>
-                  <td className="py-3.5 px-4 text-right text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                    {String(q.max_marks)} pts · {Math.round(Number(q.expected_duration_seconds) / 60)}m
-                  </td>
-                  <td className="py-3.5 px-4 text-right text-xs font-mono tabular-nums text-slate-500">
-                    {String(q.interview_frequency)}x
-                  </td>
-                  <td className="py-3.5 px-4 text-right">
-                    <button onClick={() => handleToggleFavorite(String(q.id))} className="p-1.5 text-slate-400 hover:text-amber-500 cursor-pointer" title="Toggle Favorite">
-                      <Star className={`w-4 h-4 ${q.is_favorite ? 'fill-amber-500 text-amber-500' : ''}`} />
-                    </button>
+              {questions.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-10 text-center text-xs text-slate-500 dark:text-slate-400">
+                    No questions in bank yet. Create your first question or bulk-import via CSV/XLSX/JSON.
                   </td>
                 </tr>
-              ))}
+              ) : (
+                questions.map((q) => {
+                  const qid = String(q.id);
+                  const confirming = confirmDeleteQId === qid;
+                  return (
+                    <tr key={qid} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <td className="py-3.5 px-4 font-mono text-xs text-slate-500 tabular-nums whitespace-nowrap">{String(q.question_code)}</td>
+                      <td className="py-3.5 px-4">
+                        <button onClick={() => setSelectedQ(q)} className="text-left font-semibold text-slate-900 dark:text-slate-100 hover:text-blue-700 dark:hover:text-blue-400 cursor-pointer">
+                          {String(q.title)}
+                        </button>
+                        <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                          {String(q.domain)} · {String(q.job_role)} · {String(q.module)} · {String(q.topic)}
+                          {q.is_critical ? ' · Critical' : ''}
+                        </div>
+                      </td>
+                      <td className="py-3.5 px-4 text-xs text-slate-700 dark:text-slate-300">
+                        <div>{String(q.question_type)}</div>
+                        <div className="text-slate-500">{String(q.difficulty)} · {String(q.priority)}</div>
+                      </td>
+                      <td className="py-3.5 px-4 text-right text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                        {String(q.max_marks)} pts · {Math.round(Number(q.expected_duration_seconds) / 60)}m
+                      </td>
+                      <td className="py-3.5 px-4 text-right text-xs font-mono tabular-nums text-slate-500">
+                        {String(q.interview_frequency)}x
+                      </td>
+                      <td className="py-3.5 px-4 text-right whitespace-nowrap space-x-2">
+                        <button onClick={() => handleToggleFavorite(qid)} className="p-1 text-slate-400 hover:text-amber-500 cursor-pointer align-middle" title="Toggle Favorite">
+                          <Star className={`w-4 h-4 ${q.is_favorite ? 'fill-amber-500 text-amber-500' : ''}`} />
+                        </button>
+                        {canWrite && (
+                          <>
+                            <button onClick={() => openEditQuestion(q)} className="text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline inline-flex items-center gap-1 cursor-pointer">
+                              <Pencil className="w-3 h-3" /> Edit
+                            </button>
+                            {confirming ? (
+                              <span className="inline-flex items-center gap-1.5 text-xs">
+                                <button onClick={() => handleDeleteQuestion(qid)} className="font-semibold text-red-700 dark:text-red-400 hover:underline cursor-pointer">Confirm</button>
+                                <button onClick={() => setConfirmDeleteQId(null)} className="text-slate-500 hover:underline cursor-pointer">Cancel</button>
+                              </span>
+                            ) : (
+                              <button onClick={() => setConfirmDeleteQId(qid)} className="text-xs font-semibold text-red-700 dark:text-red-400 hover:underline inline-flex items-center gap-1 cursor-pointer">
+                                <Trash2 className="w-3 h-3" /> Delete
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
             </tbody>
           </table>
         </div>
@@ -513,15 +683,25 @@ export function QuestionBankView({ user, toast, mode = 'questions' }: { user: Au
               <div className="font-bold text-slate-900 dark:text-slate-100 pt-2">Evaluation Rubric ({String(selectedQ.max_marks)} Marks)</div>
               <p className="text-slate-700 dark:text-slate-300">{String(selectedQ.evaluation_rubric)}</p>
             </div>
+            {canWrite && (
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <button onClick={() => openEditQuestion(selectedQ)} className="px-3.5 py-2 text-xs font-semibold text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/30 rounded-lg inline-flex items-center gap-1.5 cursor-pointer">
+                  <Pencil className="w-3.5 h-3.5" /> Edit Question
+                </button>
+                <button onClick={() => handleDeleteQuestion(String(selectedQ.id))} className="px-3.5 py-2 text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-lg inline-flex items-center gap-1.5 cursor-pointer">
+                  <Trash2 className="w-3.5 h-3.5" /> Delete Question
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}
 
-      {/* Create Question Modal */}
-      {showCreate && (
+      {/* Create / Edit Question Modal */}
+      {showQuestionModal && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <form onSubmit={handleCreateQuestion} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 w-full max-w-2xl max-h-[90vh] overflow-y-auto space-y-3.5">
-            <h3 className="text-lg font-bold">Create Question</h3>
+          <form onSubmit={handleSaveQuestion} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 w-full max-w-2xl max-h-[90vh] overflow-y-auto space-y-3.5">
+            <h3 className="text-lg font-bold">{editingQuestionId ? 'Edit Question (Creates New Version)' : 'Create Question'}</h3>
             <input required placeholder="Question Title" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} className="w-full px-3 py-2 text-sm border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950" />
             <textarea required rows={3} placeholder="Full prompt / scenario description" value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} className="w-full px-3 py-2 text-sm border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950" />
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
@@ -537,11 +717,22 @@ export function QuestionBankView({ user, toast, mode = 'questions' }: { user: Au
               <select value={form.questionType} onChange={(e) => setForm({ ...form, questionType: e.target.value })} className="px-2.5 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950">
                 {QUESTION_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
               </select>
-              <input type="number" placeholder="Max Marks" value={form.maxMarks} onChange={(e) => setForm({ ...form, maxMarks: Number(e.target.value) })} className="px-2.5 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950" />
-              <input type="number" placeholder="Duration (sec)" value={form.expectedDurationSeconds} onChange={(e) => setForm({ ...form, expectedDurationSeconds: Number(e.target.value) })} className="px-2.5 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950" />
+              <select value={form.priority} onChange={(e) => setForm({ ...form, priority: e.target.value })} className="px-2.5 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950">
+                {PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}
+              </select>
+              <select value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value })} className="px-2.5 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950">
+                {QUESTION_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
+              </select>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <input placeholder="Subtopic" value={form.subtopic} onChange={(e) => setForm({ ...form, subtopic: e.target.value })} className="px-2.5 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950" />
+              <input type="number" min={1} max={1000} placeholder="Max Marks" value={form.maxMarks} onChange={(e) => setForm({ ...form, maxMarks: Number(e.target.value) })} className="px-2.5 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950" />
+              <input type="number" min={30} max={7200} placeholder="Duration (sec)" value={form.expectedDurationSeconds} onChange={(e) => setForm({ ...form, expectedDurationSeconds: Number(e.target.value) })} className="px-2.5 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950" />
+              <input placeholder="Tags (comma separated)" value={form.tags} onChange={(e) => setForm({ ...form, tags: e.target.value })} className="px-2.5 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950" />
             </div>
             <textarea required rows={2} placeholder="Expected Answer" value={form.expectedAnswer} onChange={(e) => setForm({ ...form, expectedAnswer: e.target.value })} className="w-full px-3 py-2 text-sm border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950" />
             <textarea required rows={2} placeholder="Evaluation Rubric" value={form.evaluationRubric} onChange={(e) => setForm({ ...form, evaluationRubric: e.target.value })} className="w-full px-3 py-2 text-sm border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950" />
+            <textarea rows={2} placeholder="Optional Code / Configuration Snippet" value={form.codeSnippet} onChange={(e) => setForm({ ...form, codeSnippet: e.target.value })} className="w-full px-3 py-2 text-xs font-mono border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950" />
             <div className="flex items-center gap-4 text-xs">
               <label className="inline-flex items-center gap-1.5 cursor-pointer">
                 <input type="checkbox" checked={form.isMandatory} onChange={(e) => setForm({ ...form, isMandatory: e.target.checked })} />
@@ -553,8 +744,10 @@ export function QuestionBankView({ user, toast, mode = 'questions' }: { user: Au
               </label>
             </div>
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setShowCreate(false)} className="px-4 py-2 text-xs font-semibold border border-slate-300 dark:border-slate-700 rounded-lg cursor-pointer">Cancel</button>
-              <button type="submit" className="px-4 py-2 text-xs font-semibold bg-blue-700 text-white rounded-lg cursor-pointer">Save Question</button>
+              <button type="button" onClick={() => setShowQuestionModal(false)} className="px-4 py-2 text-xs font-semibold border border-slate-300 dark:border-slate-700 rounded-lg cursor-pointer">Cancel</button>
+              <button type="submit" className="px-4 py-2 text-xs font-semibold bg-blue-700 text-white rounded-lg cursor-pointer">
+                {editingQuestionId ? 'Save Changes' : 'Save Question'}
+              </button>
             </div>
           </form>
         </div>
