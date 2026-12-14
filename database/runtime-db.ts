@@ -1040,9 +1040,9 @@ function buildPgPool(databaseUrl: string): pg.Pool {
 
   return new pg.Pool({
     connectionString: cleanUrl,
-    max: process.env.VERCEL ? 5 : 10,
-    idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 10_000,
+    max: process.env.VERCEL ? 2 : 10,
+    idleTimeoutMillis: 10_000,
+    connectionTimeoutMillis: 3_000,
     ssl: isLocal ? false : { rejectUnauthorized: false },
   });
 }
@@ -1061,8 +1061,10 @@ export async function getDatabase(customPath?: string): Promise<AppDatabase> {
   if (!singletonDbPromise) {
     singletonDbPromise = (async () => {
       const cfg = getRuntimeConfig();
-      if (cfg.databaseUrl) {
-        const pool = buildPgPool(cfg.databaseUrl);
+      const dbUrl = cfg.databaseUrl || process.env.DATABASE_URL || process.env.POSTGRES_URL || process.env.POSTGRES_URL_NON_POOLING || process.env.SUPABASE_DB_URL;
+
+      if (dbUrl) {
+        const pool = buildPgPool(dbUrl);
         const pgDb = new PgClientDatabase(pool, pool);
         await pgDb.get('SELECT 1 AS ok');
         await initializeDatabaseSchema(pgDb);

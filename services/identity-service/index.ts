@@ -277,10 +277,42 @@ export function createIdentityRouter(db: AppDatabase) {
 
     const { email } = parsed.data;
     const cfg = getRuntimeConfig();
-    const user = await db.get<{ id: string; email: string; full_name: string; is_active: number }>(
+    let user = await db.get<{ id: string; email: string; full_name: string; is_active: number }>(
       'SELECT id, email, full_name, is_active FROM identity_users WHERE email = ?',
       email,
     );
+
+    if (!user) {
+      const cand = await db.get<{ organization_id: string; full_name: string }>(
+        'SELECT organization_id, full_name FROM cand_candidates WHERE email = ? AND deleted_at IS NULL LIMIT 1',
+        email,
+      );
+      if (cand) {
+        const uid = `usr_${crypto.randomUUID().slice(0, 8)}`;
+        const now = new Date().toISOString();
+        await db.run(
+          `INSERT INTO identity_users (id, email, full_name, title, timezone, is_active, is_super_admin, created_at, updated_at)
+           VALUES (?, ?, ?, 'Candidate', 'UTC', 1, 0, ?, ?)`,
+          uid,
+          email,
+          cand.full_name,
+          now,
+          now,
+        );
+        await db.run(
+          `INSERT OR IGNORE INTO org_memberships (id, organization_id, user_id, role_code, is_active, created_at)
+           VALUES (?, ?, ?, 'CANDIDATE', 1, ?)`,
+          `mem_${crypto.randomUUID().slice(0, 8)}`,
+          cand.organization_id,
+          uid,
+          now,
+        );
+        user = await db.get<{ id: string; email: string; full_name: string; is_active: number }>(
+          'SELECT id, email, full_name, is_active FROM identity_users WHERE email = ?',
+          email,
+        );
+      }
+    }
 
     if (!user || !user.is_active) {
       await appendSecurityEvent(db, {
