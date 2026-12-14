@@ -11,9 +11,11 @@ interface ConnectedPeer {
   roleCode: RoleCode;
   organizationId: string;
   interviewId: string;
+  inCall: boolean;
   audioEnabled: boolean;
   videoEnabled: boolean;
   screenSharing: boolean;
+  screenStreamId: string | null;
 }
 
 function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
@@ -27,6 +29,21 @@ function parseCookieHeader(cookieHeader: string | undefined): Record<string, str
     out[key] = val;
   }
   return out;
+}
+
+function isCandidateAdmitted(db: DatabaseSync, interviewId: string, userId: string): boolean {
+  const row = db
+    .prepare(
+      `SELECT p.admission_status, r.waiting_room_enabled
+       FROM mtg_rooms r
+       LEFT JOIN mtg_participants p ON p.room_id = r.id AND p.participant_identity = ?
+       WHERE r.interview_id = ?`,
+    )
+    .get(userId, interviewId) as { admission_status: string | null; waiting_room_enabled: number } | undefined;
+
+  if (!row) return false;
+  if (!row.waiting_room_enabled) return true;
+  return row.admission_status === 'admitted';
 }
 
 export function attachRealtimeWebSocketServer(httpServer: HttpServer, db: DatabaseSync) {
@@ -48,15 +65,19 @@ export function attachRealtimeWebSocketServer(httpServer: HttpServer, db: Databa
   function broadcastPresence(roomKey: string) {
     const peers = rooms.get(roomKey);
     if (!peers) return;
-    const list = Array.from(peers.values()).map((p) => ({
-      userId: p.userId,
-      displayName: p.displayName,
-      roleCode: p.roleCode,
-      audioEnabled: p.audioEnabled,
-      videoEnabled: p.videoEnabled,
-      screenSharing: p.screenSharing,
-    }));
-    const payload = JSON.stringify({ type: 'presence:sync', payload: { participants: list } });
+    // Only participants who explicitly clicked "Join Live Call" (and are admitted) appear as active call peers
+    const activeCallPeers = Array.from(peers.values())
+      .filter((p) => p.inCall)
+      .map((p) => ({
+        userId: p.userId,
+        displayName: p.displayName,
+        roleCode: p.roleCode,
+        audioEnabled: p.audioEnabled,
+        videoEnabled: p.videoEnabled,
+        screenSharing: p.screenSharing,
+        screenStreamId: p.screenStreamId,
+      }));
+    const payload = JSON.stringify({ type: 'presence:sync', payload: { participants: activeCallPeers } });
     for (const peer of peers.values()) {
       if (peer.ws.readyState === WebSocket.OPEN) {
         peer.ws.send(payload);
@@ -128,33 +149,77 @@ export function attachRealtimeWebSocketServer(httpServer: HttpServer, db: Databa
         roleCode: auth.roleCode,
         organizationId: auth.organizationId,
         interviewId,
-        audioEnabled: true,
-        videoEnabled: true,
+        inCall: false,
+        audioEnabled: false,
+        videoEnabled: false,
         screenSharing: false,
+        screenStreamId: null,
       };
 
       roomPeers.set(auth.userId, peer);
+      // Sync current active call peers to newly connected socket (without adding them to active call yet)
       broadcastPresence(roomKey);
-
-      // Notify existing peers so WebRTC offers can be initiated
-      for (const other of roomPeers.values()) {
-        if (other.userId !== peer.userId && other.ws.readyState === WebSocket.OPEN) {
-          other.ws.send(
-            JSON.stringify({
-              type: 'rtc:peer_joined',
-              payload: { userId: peer.userId, displayName: peer.displayName, roleCode: peer.roleCode },
-            }),
-          );
-        }
-      }
 
       ws.on('message', (raw) => {
         try {
           const msg = JSON.parse(raw.toString()) as { type: string; toUserId?: string; payload?: Record<string, unknown> };
+
+          if (msg.type === 'call:join') {
+            if (peer.roleCode === RoleCode.CANDIDATE && !isCandidateAdmitted(db, interviewId, peer.userId)) {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'call:denied', payload: { reason: 'Waiting for interviewer admission' } }));
+              }
+              return;
+            }
+            peer.inCall = true;
+            if (msg.payload) {
+              peer.audioEnabled = Boolean(msg.payload.audioEnabled ?? peer.audioEnabled);
+              peer.videoEnabled = Boolean(msg.payload.videoEnabled ?? peer.videoEnabled);
+              peer.screenSharing = Boolean(msg.payload.screenSharing ?? peer.screenSharing);
+              peer.screenStreamId =
+                typeof msg.payload.screenStreamId === 'string' ? msg.payload.screenStreamId : null;
+            }
+            broadcastPresence(roomKey);
+
+            // Notify active call peers so WebRTC PeerConnections are established
+            for (const other of roomPeers.values()) {
+              if (other.inCall && other.userId !== peer.userId && other.ws.readyState === WebSocket.OPEN) {
+                other.ws.send(
+                  JSON.stringify({
+                    type: 'rtc:peer_joined',
+                    payload: { userId: peer.userId, displayName: peer.displayName, roleCode: peer.roleCode },
+                  }),
+                );
+              }
+            }
+            return;
+          }
+
+          if (msg.type === 'call:leave') {
+            if (peer.inCall) {
+              peer.inCall = false;
+              peer.audioEnabled = false;
+              peer.videoEnabled = false;
+              peer.screenSharing = false;
+              peer.screenStreamId = null;
+              for (const other of roomPeers.values()) {
+                if (other.userId !== peer.userId && other.ws.readyState === WebSocket.OPEN) {
+                  other.ws.send(JSON.stringify({ type: 'rtc:peer_left', payload: { userId: peer.userId } }));
+                }
+              }
+              broadcastPresence(roomKey);
+            }
+            return;
+          }
+
           if (msg.type === 'media:state' && msg.payload) {
             peer.audioEnabled = Boolean(msg.payload.audioEnabled ?? peer.audioEnabled);
             peer.videoEnabled = Boolean(msg.payload.videoEnabled ?? peer.videoEnabled);
             peer.screenSharing = Boolean(msg.payload.screenSharing ?? peer.screenSharing);
+            if ('screenStreamId' in msg.payload) {
+              peer.screenStreamId =
+                typeof msg.payload.screenStreamId === 'string' ? msg.payload.screenStreamId : null;
+            }
             broadcastPresence(roomKey);
             return;
           }
@@ -164,7 +229,7 @@ export function attachRealtimeWebSocketServer(httpServer: HttpServer, db: Databa
             msg.toUserId
           ) {
             const target = roomPeers.get(msg.toUserId);
-            if (target && target.ws.readyState === WebSocket.OPEN) {
+            if (target && target.inCall && peer.inCall && target.ws.readyState === WebSocket.OPEN) {
               target.ws.send(
                 JSON.stringify({
                   type: msg.type,
@@ -194,13 +259,16 @@ export function attachRealtimeWebSocketServer(httpServer: HttpServer, db: Databa
         const current = rooms.get(roomKey);
         if (!current) return;
         if (current.get(auth.userId)?.ws === ws) {
+          const wasInCall = peer.inCall;
           current.delete(auth.userId);
-          for (const other of current.values()) {
-            if (other.ws.readyState === WebSocket.OPEN) {
-              other.ws.send(JSON.stringify({ type: 'rtc:peer_left', payload: { userId: auth.userId } }));
+          if (wasInCall) {
+            for (const other of current.values()) {
+              if (other.ws.readyState === WebSocket.OPEN) {
+                other.ws.send(JSON.stringify({ type: 'rtc:peer_left', payload: { userId: auth.userId } }));
+              }
             }
+            broadcastPresence(roomKey);
           }
-          broadcastPresence(roomKey);
           if (current.size === 0) rooms.delete(roomKey);
         }
       });

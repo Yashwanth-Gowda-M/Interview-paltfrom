@@ -18,6 +18,7 @@ function slugify(input: string): string {
 
 export function LoginView({ onAuthenticated }: LoginViewProps) {
   const [checkingSetup, setCheckingSetup] = useState(true);
+  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [needsSetup, setNeedsSetup] = useState(false);
   const [resendConfigured, setResendConfigured] = useState(false);
 
@@ -44,14 +45,22 @@ export function LoginView({ onAuthenticated }: LoginViewProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
+  function loadBootstrapStatus() {
+    setCheckingSetup(true);
+    setBootstrapError(null);
     apiFetch<{ needsSetup: boolean; resendConfigured: boolean }>('/api/v1/auth/bootstrap-status')
       .then((res) => {
         setNeedsSetup(res.data.needsSetup);
         setResendConfigured(res.data.resendConfigured);
       })
-      .catch(() => {})
+      .catch((err) => {
+        setBootstrapError(err instanceof Error ? err.message : 'Unable to reach TalentGrid API server');
+      })
       .finally(() => setCheckingSetup(false));
+  }
+
+  useEffect(() => {
+    loadBootstrapStatus();
   }, []);
 
   async function handleBootstrap(e: React.FormEvent) {
@@ -163,7 +172,21 @@ export function LoginView({ onAuthenticated }: LoginViewProps) {
           </div>
         </div>
 
-        {needsSetup ? (
+        {bootstrapError ? (
+          <div className="space-y-4">
+            <div className="p-4 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300 space-y-1.5">
+              <div className="font-semibold">API Gateway Connection Failed</div>
+              <div>{bootstrapError}</div>
+            </div>
+            <button
+              type="button"
+              onClick={loadBootstrapStatus}
+              className="w-full py-2.5 px-4 bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+            >
+              Retry Connection
+            </button>
+          </div>
+        ) : needsSetup ? (
           <>
             <h2 className="text-2xl font-bold text-slate-900 dark:text-slate-100 tracking-tight mb-1.5">
               Initialize Workspace

@@ -187,7 +187,7 @@ export function createApiGateway(db: DatabaseSync, broadcastToRoom?: RoomBroadca
     qbRouter(req, res, next);
   });
   v1.use('/interviews', requireAuth, createInterviewRouter(db));
-  v1.use('/meetings', requireAuth, createMeetingRouter(db));
+  v1.use('/meetings', requireAuth, createMeetingRouter(db, broadcastToRoom));
   v1.use('/question-delivery', requireAuth, createQuestionDeliveryRouter(db, broadcastToRoom));
   v1.use('/assessments', requireAuth, createAssessmentRouter(db));
   v1.use('/evaluations', requireAuth, createEvaluationRouter(db));

@@ -858,4 +858,246 @@ describe('TalentGrid Clean-Boot Workspace Bootstrap & Full CRUD Lifecycle', () =
     expect((await cleanReq(`/api/v1/users/${memberId}`, { method: 'DELETE', token })).status).toBe(200);
     expect((await cleanReq(`/api/v1/organizations/departments/${deptId}`, { method: 'DELETE', token })).status).toBe(200);
   });
+
+  it('10. Serves API routes cleanly via Vercel serverless entrypoint (/api/index.ts)', async () => {
+    const prevDbEnv = process.env.SQLITE_DB_PATH;
+    const vercelTestDb = path.join(os.tmpdir(), `talentgrid-vercel-${Date.now()}.sqlite`);
+    process.env.SQLITE_DB_PATH = vercelTestDb;
+
+    const { default: vercelHandler } = await import('../api/index.ts');
+    const serverlessHttp = http.createServer((req, res) => {
+      vercelHandler(req as never, res as never);
+    });
+    let url = '';
+    await new Promise<void>((resolve) => {
+      serverlessHttp.listen(0, '127.0.0.1', () => {
+        const addr = serverlessHttp.address() as { port: number };
+        url = `http://127.0.0.1:${addr.port}`;
+        resolve();
+      });
+    });
+
+    try {
+      const healthRes = await fetch(`${url}/api/v1/health`);
+      expect(healthRes.status).toBe(200);
+      const healthJson = (await healthRes.json()) as { success: boolean; data: { gateway: string } };
+      expect(healthJson.success).toBe(true);
+      expect(healthJson.data.gateway).toBe('healthy');
+
+      const bootRes = await fetch(`${url}/api/v1/auth/bootstrap-status`);
+      expect(bootRes.status).toBe(200);
+      const bootJson = (await bootRes.json()) as { success: boolean; data: { needsSetup: boolean } };
+      expect(bootJson.success).toBe(true);
+      expect(typeof bootJson.data.needsSetup).toBe('boolean');
+    } finally {
+      process.env.SQLITE_DB_PATH = prevDbEnv;
+      await new Promise<void>((resolve) => serverlessHttp.close(() => resolve()));
+      if (fs.existsSync(vercelTestDb)) fs.unlinkSync(vercelTestDb);
+    }
+  });
+
+  it('11. Enforces live meeting lifecycle (waiting room, admission, start, WebSocket call:join/screenStreamId, leave, end)', async () => {
+    const { WebSocket } = await import('ws');
+
+    // Create candidate + interviewer in clean workspace
+    const adminOtp = await cleanReq<{ previewOtp: string }>('/api/v1/auth/request-otp', {
+      method: 'POST',
+      body: { email: 'ada@acmerobotics.io' },
+    });
+    const adminVerify = await cleanReq<{ sessionToken: string; user: { userId: string } }>('/api/v1/auth/verify-otp', {
+      method: 'POST',
+      body: { email: 'ada@acmerobotics.io', otp: adminOtp.data.previewOtp },
+    });
+    const adminToken = adminVerify.data.sessionToken;
+    const adminUserId = adminVerify.data.user.userId;
+
+    const critRes = await cleanReq<{ criteriaId: string }>('/api/v1/evaluations/criteria', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        name: 'Meeting Test Criteria',
+        jobRole: 'SRE',
+        overallPassingScore: 70,
+        minimumEvaluatedQuestions: 1,
+        minimumAssessmentCoveragePct: 50,
+        maxFailedCriticalQuestions: 0,
+        moduleRules: [{ moduleName: 'Linux', weightage: 100, minimumScore: 60, mandatory: true }],
+        additionalRules: [],
+      },
+    });
+    expect(critRes.status).toBe(201);
+
+    const jobRes = await cleanReq<{ job: { id: string } }>('/api/v1/jobs', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        jobCode: 'SRE-MTG-1',
+        title: 'Site Reliability Engineer',
+        description: 'Manage production reliability and observability.',
+        requiredExperienceYears: 4,
+        mandatorySkills: ['Linux'],
+        optionalSkills: [],
+        overallPassingScore: 70,
+        selectionCriteriaId: critRes.data.criteriaId,
+      },
+    });
+    expect(jobRes.status).toBe(201);
+
+    const candRes = await cleanReq<{ candidate: { id: string } }>('/api/v1/candidates', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        fullName: 'Swaroop Tester',
+        email: 'swaroop@candidate.dev',
+        currentDesignation: 'SRE',
+        totalExperienceYears: 5,
+        relevantExperienceYears: 4,
+        appliedJobId: jobRes.data.job.id,
+        skills: ['Linux'],
+      },
+    });
+    expect(candRes.status).toBe(201);
+
+    const candUserRes = await cleanReq<{ userId: string }>('/api/v1/users', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        email: 'swaroop@candidate.dev',
+        fullName: 'Swaroop Tester',
+        roleCode: 'CANDIDATE',
+        title: 'Candidate',
+      },
+    });
+    expect(candUserRes.status).toBe(201);
+    const candUserId = candUserRes.data.userId;
+
+    const ivRes = await cleanReq<{ interview: { id: string } }>('/api/v1/interviews', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        title: 'SRE Live Screening',
+        candidateId: candRes.data.candidate.id,
+        jobId: jobRes.data.job.id,
+        roundName: 'Technical Round 1',
+        roundOrder: 1,
+        scheduledAtUtc: new Date(Date.now() + 3600 * 1000).toISOString(),
+        durationMinutes: 45,
+        timezone: 'UTC',
+        interviewerIds: [adminUserId],
+        selectionCriteriaId: critRes.data.criteriaId,
+      },
+    });
+    expect(ivRes.status).toBe(201);
+    const ivId = ivRes.data.interview.id;
+
+    // Login as candidate
+    const cOtp = await cleanReq<{ previewOtp: string }>('/api/v1/auth/request-otp', {
+      method: 'POST',
+      body: { email: 'swaroop@candidate.dev' },
+    });
+    const cVerify = await cleanReq<{ sessionToken: string }>('/api/v1/auth/verify-otp', {
+      method: 'POST',
+      body: { email: 'swaroop@candidate.dev', otp: cOtp.data.previewOtp },
+    });
+    const candToken = cVerify.data.sessionToken;
+
+    // Candidate checks in -> enters waiting room
+    const candTokenRes = await cleanReq<{ provider: string; isActive: boolean; admissionStatus: string }>(
+      `/api/v1/meetings/${ivId}/token`,
+      { method: 'POST', token: candToken, body: {} },
+    );
+    expect(candTokenRes.status).toBe(200);
+    expect(candTokenRes.data.provider).toBe('webrtc-ws');
+    expect(candTokenRes.data.isActive).toBe(true);
+    expect(candTokenRes.data.admissionStatus).toBe('waiting');
+
+    // Candidate cannot start or end the meeting
+    expect((await cleanReq(`/api/v1/meetings/${ivId}/start`, { method: 'POST', token: candToken, body: {} })).status).toBe(403);
+    expect((await cleanReq(`/api/v1/meetings/${ivId}/end`, { method: 'POST', token: candToken, body: {} })).status).toBe(403);
+
+    // Connect both WebSockets
+    const wsUrlBase = cleanBaseUrl.replace(/^http/, 'ws');
+    const adminWs = new WebSocket(`${wsUrlBase}/ws/interview?interviewId=${ivId}&token=${encodeURIComponent(adminToken)}`);
+    const candWs = new WebSocket(`${wsUrlBase}/ws/interview?interviewId=${ivId}&token=${encodeURIComponent(candToken)}`);
+
+    const adminFrames: Array<{ type: string; payload?: Record<string, unknown> }> = [];
+    const candFrames: Array<{ type: string; payload?: Record<string, unknown> }> = [];
+    adminWs.on('message', (d) => adminFrames.push(JSON.parse(d.toString())));
+    candWs.on('message', (d) => candFrames.push(JSON.parse(d.toString())));
+
+    await Promise.all([
+      new Promise<void>((r) => adminWs.once('open', () => r())),
+      new Promise<void>((r) => candWs.once('open', () => r())),
+    ]);
+    await new Promise((r) => setTimeout(r, 100));
+
+    // Before clicking Join, presence:sync must show 0 active call participants
+    const initialPresence = [...adminFrames].reverse().find((f) => f.type === 'presence:sync');
+    expect((initialPresence?.payload?.participants as unknown[])?.length).toBe(0);
+
+    // Unadmitted candidate sending call:join receives call:denied
+    candWs.send(JSON.stringify({ type: 'call:join', payload: { audioEnabled: true, videoEnabled: true } }));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(candFrames.some((f) => f.type === 'call:denied')).toBe(true);
+
+    // Admin admits candidate + starts session
+    const admitRes = await cleanReq(`/api/v1/meetings/${ivId}/admit`, {
+      method: 'POST',
+      token: adminToken,
+      body: { participantIdentity: candUserId, action: 'admitted' },
+    });
+    expect(admitRes.status).toBe(200);
+
+    const startRes = await cleanReq<{ started: boolean; interviewStatus: string }>(`/api/v1/meetings/${ivId}/start`, {
+      method: 'POST',
+      token: adminToken,
+      body: {},
+    });
+    expect(startRes.status).toBe(200);
+    expect(startRes.data.started).toBe(true);
+    expect(startRes.data.interviewStatus).toBe('In Progress');
+
+    // Candidate joins call & shares screen -> screenStreamId synced in presence:sync
+    adminWs.send(JSON.stringify({ type: 'call:join', payload: { audioEnabled: true, videoEnabled: true } }));
+    candWs.send(
+      JSON.stringify({
+        type: 'call:join',
+        payload: { audioEnabled: true, videoEnabled: true, screenSharing: true, screenStreamId: 'cand-screen-123' },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 120));
+
+    const syncedPresence = [...adminFrames].reverse().find((f) => f.type === 'presence:sync');
+    const peers = (syncedPresence?.payload?.participants as Array<{ userId: string; screenSharing: boolean; screenStreamId: string | null }>) || [];
+    expect(peers.length).toBe(2);
+    const candPeer = peers.find((p) => p.userId === candUserId);
+    expect(candPeer?.screenSharing).toBe(true);
+    expect(candPeer?.screenStreamId).toBe('cand-screen-123');
+
+    // Leave call + End meeting
+    expect((await cleanReq(`/api/v1/meetings/${ivId}/leave`, { method: 'POST', token: candToken, body: {} })).status).toBe(200);
+    const endRes = await cleanReq<{ ended: boolean; interviewStatus: string }>(`/api/v1/meetings/${ivId}/end`, {
+      method: 'POST',
+      token: adminToken,
+      body: { reason: 'Interview finished cleanly' },
+    });
+    expect(endRes.status).toBe(200);
+    expect(endRes.data.ended).toBe(true);
+    expect(endRes.data.interviewStatus).toBe('Completed');
+
+    await new Promise((r) => setTimeout(r, 80));
+    expect(candFrames.some((f) => f.type === 'meeting:ended')).toBe(true);
+
+    const statusAfterEnd = await cleanReq<{ isActive: boolean; interviewStatus: string; admissionStatus: string }>(
+      `/api/v1/meetings/${ivId}/status`,
+      { token: candToken },
+    );
+    expect(statusAfterEnd.status).toBe(200);
+    expect(statusAfterEnd.data.isActive).toBe(false);
+    expect(statusAfterEnd.data.interviewStatus).toBe('Completed');
+    expect(statusAfterEnd.data.admissionStatus).toBe('admitted');
+
+    adminWs.close();
+    candWs.close();
+  });
 });

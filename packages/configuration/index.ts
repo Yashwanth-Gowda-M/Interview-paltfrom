@@ -323,7 +323,9 @@ export function getRuntimeConfig() {
     livekitApiKey: process.env.LIVEKIT_API_KEY || '',
     livekitApiSecret: process.env.LIVEKIT_API_SECRET || '',
     supabaseUrl: process.env.NEXT_PUBLIC_SUPABASE_URL || '',
-    sqliteDbPath: process.env.SQLITE_DB_PATH || './data/interview-platform.sqlite',
+    sqliteDbPath:
+      process.env.SQLITE_DB_PATH ||
+      (process.env.VERCEL ? '/tmp/talentgrid-interview-platform.sqlite' : './data/interview-platform.sqlite'),
     otpExpiryMinutes: Number(process.env.OTP_EXPIRY_MINUTES || 10),
     otpCooldownSeconds: Number(process.env.OTP_COOLDOWN_SECONDS || 30),
     otpMaxAttempts: Number(process.env.OTP_MAX_ATTEMPTS || 5),
