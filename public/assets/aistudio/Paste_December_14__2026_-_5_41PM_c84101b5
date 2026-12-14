@@ -1,0 +1,1667 @@
+# Build a Production-Ready Interview Management & Assessment Platform
+
+## 1. Project Objective
+
+Build a complete, secure, scalable, multi-tenant Interview Management and Assessment Platform using a microservices architecture.
+
+The platform must combine:
+
+- Live video conferencing.
+- Audio conferencing.
+- Screen sharing.
+- Real-time chat.
+- Centralized question bank.
+- Multi-level question filtering.
+- Real-time question publishing.
+- Question-wise grading and scoring.
+- Configurable selection criteria.
+- Automated interview evaluation.
+- Interview scorecards.
+- Multi-round interviews.
+- Candidate management.
+- Interview scheduling.
+- Hiring decision management.
+- Reports and analytics.
+
+The platform must support technical and non-technical interviews across different organizations, departments, job roles and experience levels.
+
+Build the complete application as one integrated deliverable. Do not divide development into phases. Do not leave incomplete modules, dummy buttons, mock APIs or placeholder implementations.
+
+## 2. Technology Stack
+
+Use the following technology stack:
+
+| Component | Technology |
+|---|---|
+| Source of Truth | GitHub |
+| Deployment | Vercel |
+| Frontend | Next.js, TypeScript |
+| UI | Tailwind CSS, shadcn/ui |
+| Backend | Node.js, TypeScript |
+| Architecture | Microservices |
+| API Gateway | Next.js server-side API gateway |
+| Database | Supabase PostgreSQL |
+| Real-time Communication | Supabase Realtime |
+| Video and Audio | LiveKit / WebRTC |
+| Screen Sharing | WebRTC |
+| Authentication | Custom email OTP |
+| Email Provider | Resend.com |
+| File Storage | Supabase Storage |
+| API Validation | Zod |
+| API Documentation | OpenAPI / Swagger |
+| Testing | Vitest and Playwright |
+| CI/CD | GitHub Actions |
+
+### Infrastructure Constraints
+
+- Prefer free-tier-compatible services.
+- Avoid unnecessary paid subscriptions.
+- Do not introduce Redis, Kafka, RabbitMQ or additional infrastructure unless absolutely necessary.
+- Use PostgreSQL-backed event processing and Supabase Realtime where appropriate.
+- Do not depend on Vercel Cron for essential application functionality.
+- Do not hardcode credentials, API keys, URLs or business configuration.
+- Minimize environment variables.
+- Do not use Supabase Auth. Implement secure custom authentication.
+- Verify provider limitations before claiming that any functionality is completely free.
+- Do not implement a fake video calling system if the actual provider requires configuration.
+- Document any commercial-use restrictions, service quotas or external infrastructure requirements.
+
+## 3. Microservices Architecture
+
+Implement independently deployable microservices within a monorepo.
+
+Each microservice must have:
+
+- Independent business logic.
+- Dedicated API endpoints.
+- Clearly defined data ownership.
+- Independent configuration.
+- Input validation.
+- Authentication and authorization.
+- Error handling.
+- Structured logging.
+- Health check endpoint.
+- Unit and integration tests.
+- Independent deployment configuration.
+- API documentation.
+
+Use a single Supabase PostgreSQL instance initially to minimize infrastructure costs, but maintain separate database schemas and appropriate database permissions for each microservice.
+
+Microservices must not directly modify tables owned by another microservice.
+
+Use internal APIs and domain events for inter-service communication.
+
+### Required Microservices
+
+| Microservice | Responsibility |
+|---|---|
+| API Gateway | Routing, authentication, authorization, rate limiting |
+| Identity Service | OTP, sessions, MFA, user authentication |
+| Organization Service | Multi-tenancy, departments, memberships |
+| User Service | User profiles, roles, permissions |
+| Candidate Service | Candidate profiles and application management |
+| Job Service | Job profiles, skills and hiring requirements |
+| Question Bank Service | Questions, categories, answers and imports |
+| Interview Service | Scheduling, rounds, panels and lifecycle |
+| Meeting Service | Video, audio, screen sharing and meeting tokens |
+| Question Delivery Service | Real-time question publishing |
+| Assessment Service | Grading, scoring and interviewer feedback |
+| Evaluation Service | Selection criteria and eligibility validation |
+| Notification Service | Email invitations, reminders and notifications |
+| Reporting Service | Scorecards, reports and exports |
+| Audit Service | Security events and activity tracking |
+| Analytics Service | Interview and hiring analytics |
+
+### Architecture Flow
+
+Client applications communicate with the API Gateway.
+
+The API Gateway communicates with the relevant microservices.
+
+Each microservice owns its database schema and exposes controlled APIs.
+
+Supabase Realtime handles authorized real-time application events.
+
+LiveKit handles media communication independently from the application backend.
+
+Resend handles transactional emails.
+
+Do not route audio, video or screen-sharing media through Vercel serverless functions.
+
+Use secure server-side generation of meeting access tokens.
+
+### Inter-Service Communication
+
+Implement:
+
+- REST APIs for synchronous operations.
+- Domain events for asynchronous operations.
+- Transactional outbox pattern where required.
+- Idempotency keys.
+- Retry mechanisms.
+- Correlation IDs.
+- Request timeouts.
+- Event deduplication.
+- Consistent error response format.
+- Versioned APIs.
+- Secure service-to-service authentication.
+
+Do not assume Vercel serverless functions can run persistent background workers or WebSocket servers.
+
+Use supported external real-time infrastructure and durable event processing mechanisms.
+
+## 4. Repository Structure
+
+Create a GitHub-compatible monorepo using pnpm workspaces and Turborepo.
+
+Suggested structure:
+
+```
+interview-platform/
+├── apps/
+│   ├── web/
+│   └── api-gateway/
+├── services/
+│   ├── identity-service/
+│   ├── organization-service/
+│   ├── user-service/
+│   ├── candidate-service/
+│   ├── job-service/
+│   ├── question-bank-service/
+│   ├── interview-service/
+│   ├── meeting-service/
+│   ├── question-delivery-service/
+│   ├── assessment-service/
+│   ├── evaluation-service/
+│   ├── notification-service/
+│   ├── reporting-service/
+│   ├── audit-service/
+│   └── analytics-service/
+├── packages/
+│   ├── ui/
+│   ├── shared-types/
+│   ├── validation/
+│   ├── api-client/
+│   ├── security/
+│   ├── event-contracts/
+│   └── configuration/
+├── database/
+│   ├── migrations/
+│   ├── schemas/
+│   ├── policies/
+│   └── seeds/
+├── infrastructure/
+├── tests/
+├── docs/
+├── .github/workflows/
+├── .env.example
+├── pnpm-workspace.yaml
+├── turbo.json
+└── README.md
+```
+
+Maintain clear service boundaries. Do not simply create folders and implement all business logic inside one monolithic backend.
+
+Support independent deployments and a cost-conscious local development environment.
+
+## 5. Multi-Tenant Architecture
+
+The platform must support multiple independent organizations.
+
+Every organization must have its own:
+
+- Administrators.
+- HR team.
+- Interviewers.
+- Hiring managers.
+- Candidates.
+- Departments.
+- Job profiles.
+- Question banks.
+- Interview templates.
+- Evaluation criteria.
+- Scorecards.
+- Reports.
+- Branding.
+- Organization settings.
+
+Implement strict tenant isolation.
+
+Every tenant-owned resource must include an organization identifier.
+
+Enforce tenant isolation at API and database levels.
+
+Never allow one organization to access another organization's private data.
+
+Support users belonging to multiple organizations with different roles.
+
+## 6. Authentication and Security
+
+Implement custom passwordless authentication using Resend email OTP.
+
+### Authentication Features
+
+- Email-based login.
+- OTP verification.
+- Configurable OTP expiration.
+- Single-use OTP.
+- Resend OTP cooldown.
+- Maximum verification attempts.
+- Rate limiting.
+- Secure session management.
+- Session expiration.
+- Logout from current device.
+- Logout from all devices.
+- Optional TOTP-based MFA.
+- Account activation and deactivation.
+- Login history.
+
+Store OTPs securely using hashing.
+
+Never store OTPs in plaintext.
+
+Use secure HttpOnly cookies and appropriate CSRF protection.
+
+Do not expose session tokens or service credentials to client-side JavaScript.
+
+### User Roles
+
+- Super Admin.
+- Organization Admin.
+- HR / Recruiter.
+- Hiring Manager.
+- Interviewer.
+- Candidate.
+- Auditor.
+
+Implement granular permission-based RBAC instead of relying exclusively on hardcoded role names.
+
+Support custom roles and permission assignments.
+
+## 7. Super Admin Dashboard
+
+Provide a global administration dashboard containing:
+
+- Total organizations.
+- Active organizations.
+- Total users.
+- Total candidates.
+- Total interviews.
+- Active interviews.
+- Completed interviews.
+- Platform usage.
+- Service health.
+- System errors.
+- Audit logs.
+- Organization management.
+- Global configuration.
+- Feature controls.
+
+Super Admin must be able to activate, deactivate and manage organizations.
+
+Access to sensitive tenant information must be restricted and audited.
+
+## 8. Organization Administration
+
+Provide organization administrators with:
+
+- Organization profile management.
+- Branding configuration.
+- Department management.
+- User management.
+- Role and permission management.
+- Interviewer management.
+- Candidate management.
+- Job profile management.
+- Question bank management.
+- Interview template management.
+- Selection criteria management.
+- Reports.
+- Organization-level audit logs.
+
+## 9. Centralized Question Bank
+
+Support thousands of questions with scalable search, filtering and pagination.
+
+### Question Classification Hierarchy
+
+```
+Domain
+  → Job Role
+    → Module
+      → Topic
+        → Subtopic
+          → Question
+```
+
+Example:
+
+```
+Information Technology
+  → DevOps Engineer
+    → Kubernetes
+      → Networking
+        → CNI
+          → Troubleshooting Question
+```
+
+Support reusable questions across multiple classifications and job roles.
+
+### Question Attributes
+
+Each question must support:
+
+- Unique question ID.
+- Question title.
+- Question description.
+- Domain.
+- Job role.
+- Module.
+- Topic.
+- Subtopic.
+- Technology.
+- Technology version.
+- Difficulty.
+- Experience level.
+- Question type.
+- Expected answer.
+- Alternative acceptable answers.
+- Evaluation rubric.
+- Maximum marks.
+- Weightage.
+- Expected answering duration.
+- Priority.
+- Tags.
+- Interview frequency.
+- Mandatory question flag.
+- Critical question flag.
+- Supporting attachments.
+- Code snippets.
+- Created by.
+- Approved by.
+- Version.
+- Status.
+- Created and updated timestamps.
+
+### Question Types
+
+Support:
+
+- Definition.
+- Conceptual.
+- Scenario-based.
+- Troubleshooting.
+- Critical thinking.
+- Practical.
+- Coding.
+- Multiple choice.
+- Multiple select.
+- True or false.
+- Architecture design.
+- System design.
+- Behavioral.
+- Managerial.
+- Open-ended.
+
+### Difficulty Levels
+
+- Beginner.
+- Intermediate.
+- Advanced.
+- Expert.
+
+### Question Status
+
+- Draft.
+- Under Review.
+- Approved.
+- Active.
+- Inactive.
+- Archived.
+
+### Question Bank Operations
+
+- Create questions.
+- Edit questions.
+- Delete or archive questions.
+- Duplicate questions.
+- Approve questions.
+- Bulk update.
+- Bulk import.
+- Bulk export.
+- Question version history.
+- Duplicate detection.
+- Question usage history.
+- Question performance analytics.
+- Favorite questions.
+- Saved question collections.
+- Random question selection.
+- Predefined question sets.
+
+### Bulk Import
+
+Support CSV, XLSX and JSON imports.
+
+Provide:
+
+- Downloadable import templates.
+- Column mapping.
+- Data validation.
+- Duplicate detection.
+- Import preview.
+- Row-level validation errors.
+- Import summary.
+- Batch processing.
+- Retry failed records.
+- Support for importing more than 10,000 questions without loading all records into browser memory.
+
+### Multi-Level Filtering
+
+Allow combined filtering by:
+
+- Domain.
+- Job role.
+- Module.
+- Topic.
+- Subtopic.
+- Difficulty.
+- Experience level.
+- Question type.
+- Priority.
+- Tags.
+- Marks.
+- Expected duration.
+- Technology version.
+- Mandatory status.
+- Interview frequency.
+- Previously asked questions.
+- Unused questions.
+- Question status.
+
+Use cascading filters, searchable dropdowns, full-text search, server-side pagination and indexed database queries.
+
+Do not load the entire question bank into the frontend.
+
+## 10. Job Profile Management
+
+Allow HR and hiring managers to create job profiles.
+
+Each job profile must contain:
+
+- Job title.
+- Job ID.
+- Department.
+- Job description.
+- Required experience.
+- Mandatory skills.
+- Optional skills.
+- Required technologies.
+- Interview rounds.
+- Interview duration.
+- Interview panel.
+- Evaluation template.
+- Selection criteria.
+- Overall passing score.
+- Module-wise passing scores.
+- Critical skill requirements.
+- Job status.
+
+Allow reusable job profile templates.
+
+## 11. Candidate Management
+
+Maintain candidate profiles containing:
+
+- Candidate ID.
+- Full name.
+- Email address.
+- Phone number.
+- Resume.
+- Total experience.
+- Relevant experience.
+- Current designation.
+- Applied job profile.
+- Skills.
+- Supporting documents.
+- Interview history.
+- Interview status.
+- Round-wise results.
+- Final hiring status.
+- Recruiter remarks.
+
+Support candidate search, filters, pagination, bulk import and export.
+
+Restrict access to candidate personal information.
+
+Provide configurable data retention and deletion policies.
+
+## 12. Interview Scheduling
+
+Allow HR and authorized users to:
+
+- Schedule interviews.
+- Select candidates.
+- Select job profiles.
+- Assign interviewers.
+- Assign multiple panel members.
+- Configure interview rounds.
+- Set interview duration.
+- Select date and time.
+- Configure timezone.
+- Select question collections.
+- Select evaluation templates.
+- Configure selection criteria.
+- Reschedule interviews.
+- Cancel interviews.
+- Send invitations.
+- Generate secure meeting links.
+- Generate calendar invitation files.
+
+Prevent conflicting interviewer schedules within the platform.
+
+Use secure, expiring, interview-specific candidate invitation links.
+
+Store timestamps in UTC and display them in the user's configured timezone.
+
+### Interview Status
+
+- Draft.
+- Scheduled.
+- Waiting.
+- In Progress.
+- Paused.
+- Completed.
+- Cancelled.
+- Rescheduled.
+- No Show.
+- Evaluation Pending.
+- Decision Pending.
+- Closed.
+
+## 13. Live Interview Room
+
+Build a fully functional browser-based interview room.
+
+### Media Features
+
+- Real-time video calling.
+- Real-time audio calling.
+- Camera on/off.
+- Microphone mute/unmute.
+- Screen sharing.
+- Window sharing.
+- Browser tab sharing.
+- Device selection.
+- Speaker selection where supported.
+- Full-screen mode.
+- Participant list.
+- Connection quality indicators.
+- Reconnection handling.
+- Network failure handling.
+- Waiting room.
+- Participant admission.
+- Leave meeting.
+- End meeting.
+- Multi-participant interview panels.
+
+Use LiveKit or an equivalent WebRTC-compatible media service.
+
+Implement proper STUN/TURN support through the selected provider.
+
+Support browsers and devices according to their actual media capabilities.
+
+Handle microphone, camera and screen-sharing permission errors gracefully.
+
+### Interviewer Interface
+
+Design the interviewer interface with:
+
+- Video conference area.
+- Candidate video.
+- Interview panel video.
+- Screen-sharing area.
+- Interview timer.
+- Candidate profile panel.
+- Resume viewer.
+- Question bank panel.
+- Multi-level question filters.
+- Selected question queue.
+- Expected answer panel.
+- Evaluation rubric.
+- Question publishing controls.
+- Question scoring controls.
+- Private interviewer notes.
+- Overall score preview.
+- Interview progress.
+- Real-time chat.
+- End interview controls.
+
+Use resizable and collapsible panels.
+
+### Candidate Interface
+
+The candidate must see:
+
+- Interviewer video.
+- Candidate video.
+- Shared screen.
+- Interview timer.
+- Currently published question.
+- Previously published questions where permitted.
+- Answer submission area.
+- Code editor.
+- Chat.
+- Camera and microphone controls.
+- Screen-sharing controls.
+- Connection status.
+
+The candidate must never receive:
+
+- Private question bank.
+- Expected answers.
+- Interviewer notes.
+- Internal scoring rubrics.
+- Other candidates' information.
+- Internal selection criteria unless explicitly permitted.
+- Private real-time interviewer scores.
+
+Enforce these restrictions at the API level, not just by hiding UI elements.
+
+## 14. Real-Time Question Publishing
+
+Allow interviewers to dynamically select questions during an interview.
+
+### Workflow
+
+1. Interviewer filters the question bank.
+2. Interviewer selects a question.
+3. Interviewer privately reviews its expected answer and rubric.
+4. Interviewer adds the question to the queue or publishes it immediately.
+5. Candidate receives the question in real time.
+6. Candidate answers verbally, through text, code or screen sharing.
+7. Interviewer evaluates the answer.
+8. Interviewer saves the score and publishes the next question.
+
+### Question Delivery Features
+
+- Publish immediately.
+- Add to question queue.
+- Reorder question queue.
+- Publish next question.
+- Skip question.
+- Withdraw question.
+- Replace question.
+- Republish question.
+- Publish follow-up questions.
+- Publish custom questions.
+- Mark question as mandatory.
+- Start question timer.
+- Pause question timer.
+- Extend answering duration.
+- Record question delivery timestamp.
+- Record answering duration.
+- Track question acknowledgement.
+- Track question status.
+
+### Question Status
+
+- Queued.
+- Published.
+- Acknowledged.
+- Answering.
+- Answered.
+- Skipped.
+- Withdrawn.
+- Evaluated.
+
+Use authorized Supabase Realtime channels.
+
+Persist question events in the database.
+
+Ensure candidate reconnection restores the correct question and interview state.
+
+Snapshot the published question, expected answer, rubric and maximum marks so later question bank modifications do not change historical evaluations.
+
+## 15. Practical and Coding Assessment
+
+Provide an integrated code editor using Monaco Editor or an equivalent library.
+
+Support:
+
+- Syntax highlighting.
+- Multiple programming languages.
+- YAML.
+- JSON.
+- Shell scripts.
+- Python.
+- JavaScript.
+- Terraform HCL.
+- Dockerfile.
+- SQL.
+- Kubernetes manifests.
+- Plain text.
+- Candidate code submission.
+- Code autosave.
+- Real-time code viewing by interviewers.
+- Code submission history.
+
+Do not execute untrusted candidate code on Vercel, the API Gateway or application microservices.
+
+If code execution is enabled, use a separately isolated and resource-limited execution environment.
+
+If no execution provider is configured, provide fully functional code editing and submission without claiming execution is supported.
+
+## 16. Assessment and Scoring
+
+Allow question-wise evaluation by interviewers.
+
+Each evaluation must support:
+
+- Question ID.
+- Interview ID.
+- Interview round.
+- Interviewer ID.
+- Maximum marks.
+- Awarded marks.
+- Grade.
+- Technical accuracy.
+- Conceptual understanding.
+- Problem-solving ability.
+- Practical knowledge.
+- Communication.
+- Answer completeness.
+- Interviewer comments.
+- Strengths.
+- Weaknesses.
+- Improvement areas.
+- Evaluation timestamp.
+
+Support numeric scoring and configurable grading scales.
+
+### Default Grading Scale
+
+| Grade | Score Percentage |
+|---|---|
+| A+ | 100% |
+| A | 80% to below 100% |
+| B | 60% to below 80% |
+| C | 40% to below 60% |
+| D | Above 0% to below 40% |
+| F | 0% |
+
+Allow organizations to configure grading ranges.
+
+### Evaluation Features
+
+- Question-wise scoring.
+- Topic-wise scoring.
+- Module-wise scoring.
+- Round-wise scoring.
+- Interviewer-wise scoring.
+- Weighted scoring.
+- Rubric-based scoring.
+- Partial marks.
+- Mandatory question evaluation.
+- Critical question evaluation.
+- Private feedback.
+- Draft evaluation.
+- Autosave.
+- Evaluation submission.
+- Evaluation locking.
+- Authorized reopening.
+- Score modification audit history.
+
+Prevent awarded marks from exceeding maximum marks.
+
+Distinguish between:
+
+- Incorrect answers.
+- Unanswered questions.
+- Skipped questions.
+- Withdrawn questions.
+- Questions awaiting evaluation.
+
+Do not silently treat all these statuses as equivalent.
+
+## 17. Multi-Interviewer Evaluation
+
+Support multiple interviewers evaluating the same candidate.
+
+Each interviewer must have an independent scorecard.
+
+Support configurable score aggregation:
+
+- Average score.
+- Weighted interviewer score.
+- Designated lead interviewer score.
+- Consensus score.
+- Hiring manager-approved score.
+
+Prevent unauthorized interviewers from modifying another interviewer's evaluation.
+
+Allow independent evaluation submission before revealing other panel members' scores when configured.
+
+## 18. Selection Criteria Engine
+
+Implement a configurable, deterministic rules engine.
+
+Selection criteria must be defined before the interview or versioned when changed.
+
+### Supported Rules
+
+- Minimum overall score.
+- Minimum module score.
+- Minimum topic score.
+- Minimum round score.
+- Mandatory skill score.
+- Mandatory question score.
+- Critical question score.
+- Minimum number of evaluated questions.
+- Minimum assessment coverage.
+- Maximum allowed failed critical questions.
+- Communication score.
+- Practical assessment score.
+- Technical assessment score.
+- Weighted module score.
+- Interviewer recommendation.
+- Mandatory round clearance.
+
+Support logical AND and OR rule groups.
+
+### Example Configuration
+
+Job Role: Senior DevOps Engineer
+
+| Module | Weightage | Minimum Score |
+|---|---:|---:|
+| Linux | 10% | 50% |
+| Docker | 15% | 60% |
+| Kubernetes | 25% | 70% |
+| Terraform | 15% | 60% |
+| AWS | 20% | 60% |
+| CI/CD | 10% | 50% |
+| Communication | 5% | 50% |
+
+Overall passing score: 75%.
+
+Mandatory Kubernetes score: 70%.
+
+Minimum evaluated questions: 15.
+
+### Score Calculation
+
+Question percentage:
+
+```
+Awarded Marks / Maximum Marks × 100
+```
+
+Module percentage:
+
+```
+Total Awarded Marks / Total Eligible Maximum Marks × 100
+```
+
+Weighted overall percentage:
+
+```
+SUM(Module Percentage × Module Weightage / 100)
+```
+
+Validate that configured module weightages total 100%.
+
+Support explicit question weighting where configured.
+
+Define and display how skipped, unanswered, withdrawn and unevaluated questions affect the denominator.
+
+Do not silently redistribute missing module weightage.
+
+If mandatory evaluation coverage is incomplete, return Insufficient Assessment instead of generating a misleading pass or fail result.
+
+### Evaluation Results
+
+- Cleared.
+- Not Cleared.
+- On Hold.
+- Insufficient Assessment.
+- Evaluation Pending.
+- Manual Review Required.
+
+For every result, provide:
+
+- Rule evaluated.
+- Required value.
+- Actual value.
+- Pass or fail status.
+- Reason for failure.
+- Selection criteria version.
+- Evaluation timestamp.
+
+Do not use an opaque AI model to make final hiring decisions.
+
+Automated evaluation must be transparent, explainable and based on configured job-relevant criteria.
+
+## 19. Multi-Round Interview Management
+
+Support configurable interview rounds such as:
+
+- Screening.
+- Technical Round 1.
+- Technical Round 2.
+- Practical Assessment.
+- System Design.
+- Managerial Round.
+- HR Round.
+- Final Review.
+
+Allow each round to have independent:
+
+- Interviewers.
+- Question collections.
+- Evaluation templates.
+- Passing scores.
+- Selection rules.
+- Weightage.
+- Duration.
+- Mandatory status.
+
+Support progression to the next round based on configured eligibility rules and authorized approval.
+
+## 20. Scorecard and Reports
+
+Generate comprehensive interview scorecards.
+
+### Scorecard Content
+
+- Organization information.
+- Candidate details.
+- Job profile.
+- Interview date.
+- Interview duration.
+- Interview panel.
+- Interview round.
+- Total questions published.
+- Total questions answered.
+- Total questions skipped.
+- Total questions evaluated.
+- Question-wise marks.
+- Topic-wise performance.
+- Module-wise performance.
+- Difficulty-wise performance.
+- Interviewer-wise scores.
+- Maximum marks.
+- Awarded marks.
+- Overall percentage.
+- Weighted percentage.
+- Grade.
+- Strengths.
+- Weaknesses.
+- Improvement areas.
+- Selection criteria validation.
+- Automated eligibility result.
+- Interviewer recommendation.
+- Hiring manager decision.
+- Final remarks.
+
+### Report Formats
+
+- Interactive web report.
+- Professional A4 PDF.
+- CSV.
+- XLSX.
+- JSON.
+
+Provide professional print-ready scorecards with organization branding.
+
+Support report download, printing and authorized sharing.
+
+## 21. Hiring Decision Management
+
+Separate automated eligibility from the final hiring decision.
+
+### Final Hiring Status
+
+- Selected.
+- Rejected.
+- On Hold.
+- Additional Round Required.
+- Decision Pending.
+- Withdrawn.
+
+Allow authorized hiring managers to:
+
+- Review scorecards.
+- Review interviewer recommendations.
+- Compare job-relevant evaluation results.
+- Approve selection.
+- Reject selection.
+- Request additional interviews.
+- Override automated recommendations with mandatory justification.
+
+Record every decision and override in audit logs.
+
+Never automatically reject candidates based solely on AI-generated opinions, facial expressions, voice characteristics, appearance or protected personal attributes.
+
+## 22. Notifications
+
+Use Resend.com for transactional email notifications.
+
+### Notification Events
+
+- Account invitation.
+- Login OTP.
+- Interview scheduled.
+- Interview rescheduled.
+- Interview cancelled.
+- Interview reminder.
+- Interviewer assignment.
+- Candidate invitation.
+- Interview completed.
+- Evaluation pending.
+- Scorecard generated.
+- Hiring decision approved.
+- Candidate result notification.
+
+Provide customizable email templates.
+
+Support organization branding.
+
+Track notification delivery status.
+
+Handle provider failures, retries and duplicate prevention.
+
+Do not send confidential interviewer feedback to candidates unless explicitly authorized.
+
+Provide configurable reminder scheduling using supported infrastructure.
+
+## 23. Analytics and Dashboards
+
+### HR Dashboard
+
+- Total candidates.
+- Scheduled interviews.
+- Interviews today.
+- Active interviews.
+- Completed interviews.
+- Pending evaluations.
+- Selected candidates.
+- Rejected candidates.
+- Hiring conversion rate.
+- Job-wise interview statistics.
+
+### Interviewer Dashboard
+
+- Upcoming interviews.
+- Completed interviews.
+- Pending scorecards.
+- Interview history.
+- Question collections.
+- Favorite questions.
+- Evaluation statistics.
+
+### Hiring Manager Dashboard
+
+- Candidates awaiting decisions.
+- Round-wise results.
+- Skill-wise performance.
+- Selection criteria compliance.
+- Hiring funnel.
+- Department-wise statistics.
+
+### Question Bank Analytics
+
+- Most frequently asked questions.
+- Least frequently asked questions.
+- Average question score.
+- Question difficulty performance.
+- Module-wise question coverage.
+- Topic-wise question coverage.
+- Question usage history.
+- Questions with high failure rates.
+- Duplicate and outdated questions.
+
+Use aggregated database queries and server-side pagination.
+
+## 24. Audit and Compliance
+
+Record important activities including:
+
+- Login attempts.
+- OTP verification attempts.
+- Session changes.
+- User creation.
+- Role changes.
+- Permission changes.
+- Candidate data access.
+- Question creation and modification.
+- Question publishing.
+- Score changes.
+- Interview lifecycle changes.
+- Selection criteria changes.
+- Result generation.
+- Hiring decision changes.
+- Report downloads.
+- Data exports.
+
+Each audit record must contain:
+
+- Actor ID.
+- Organization ID.
+- Action.
+- Resource type.
+- Resource ID.
+- Timestamp.
+- Request correlation ID.
+- Relevant change metadata.
+
+Prevent unauthorized modification or deletion of audit records.
+
+Do not store passwords, OTPs, authentication tokens or unnecessary sensitive information in logs.
+
+If interview recording is supported, keep it disabled by default and require appropriate participant notice, consent, access controls and retention settings.
+
+## 25. Database Design
+
+Use PostgreSQL schemas aligned with microservice ownership.
+
+Required schemas and primary entities:
+
+### Identity Schema
+
+- users
+- otp_requests
+- sessions
+- mfa_configurations
+- login_history
+
+### Organization Schema
+
+- organizations
+- departments
+- memberships
+- organization_settings
+
+### Authorization Schema
+
+- roles
+- permissions
+- role_permissions
+- user_roles
+
+### Candidate Schema
+
+- candidates
+- candidate_documents
+- candidate_applications
+
+### Job Schema
+
+- job_profiles
+- job_skills
+- job_templates
+
+### Question Bank Schema
+
+- domains
+- job_roles
+- modules
+- topics
+- subtopics
+- questions
+- question_versions
+- question_classifications
+- question_answers
+- question_rubrics
+- question_tags
+- question_collections
+- question_collection_items
+- question_imports
+
+### Interview Schema
+
+- interviews
+- interview_rounds
+- interview_panels
+- interview_templates
+- interview_participants
+- interview_status_history
+
+### Meeting Schema
+
+- meeting_rooms
+- meeting_participants
+- meeting_events
+
+### Question Delivery Schema
+
+- question_queues
+- published_questions
+- question_delivery_events
+- candidate_answers
+- code_submissions
+
+### Assessment Schema
+
+- assessment_templates
+- question_evaluations
+- interviewer_scorecards
+- evaluation_history
+
+### Evaluation Schema
+
+- selection_criteria
+- selection_rules
+- selection_criteria_versions
+- rule_evaluation_results
+- interview_results
+- hiring_decisions
+
+### Notification Schema
+
+- notification_templates
+- notifications
+- notification_delivery_logs
+
+### Reporting Schema
+
+- scorecards
+- generated_reports
+- report_access_logs
+
+### Audit Schema
+
+- audit_logs
+- security_events
+
+### Event Infrastructure
+
+- outbox_events
+- processed_events
+- failed_events
+
+Create:
+
+- SQL migration files.
+- Primary keys.
+- Foreign keys where appropriate.
+- Unique constraints.
+- Check constraints.
+- Database indexes.
+- Full-text search indexes.
+- Tenant isolation policies.
+- Service-specific database permissions.
+- Created and updated timestamps.
+- Soft deletion where appropriate.
+
+Use separate schema permissions and avoid unrestricted database access across services.
+
+Ensure the custom authentication mechanism is securely integrated with database authorization and Supabase Realtime. Do not assume custom session cookies automatically enforce Supabase RLS.
+
+## 26. API Gateway and API Standards
+
+Implement versioned REST APIs.
+
+Example routes:
+
+```
+/api/v1/auth
+/api/v1/organizations
+/api/v1/users
+/api/v1/candidates
+/api/v1/jobs
+/api/v1/questions
+/api/v1/question-collections
+/api/v1/interviews
+/api/v1/meetings
+/api/v1/question-delivery
+/api/v1/assessments
+/api/v1/evaluations
+/api/v1/notifications
+/api/v1/reports
+/api/v1/analytics
+/api/v1/audit
+```
+
+Implement:
+
+- Authentication middleware.
+- Authorization middleware.
+- Tenant context validation.
+- Request validation.
+- Rate limiting.
+- Pagination.
+- Sorting.
+- Filtering.
+- Request correlation IDs.
+- Standardized error responses.
+- API versioning.
+- OpenAPI documentation.
+- Secure internal service authentication.
+
+Do not expose internal microservices as unrestricted public APIs.
+
+## 27. User Interface and Design
+
+Create a premium, corporate, enterprise-grade SaaS interface.
+
+### Design Requirements
+
+- Modern professional appearance.
+- Clean typography.
+- Manrope font.
+- Consistent design system.
+- Light mode.
+- Dark mode.
+- Responsive layout.
+- Collapsible sidebar.
+- Global search.
+- Breadcrumb navigation.
+- Notification center.
+- User profile menu.
+- Organization switcher.
+- Professional data tables.
+- Searchable filters.
+- Loading skeletons.
+- Empty states.
+- Error states.
+- Confirmation dialogs.
+- Toast notifications.
+- Accessible keyboard navigation.
+
+Avoid excessive gradients, decorative animations and unnecessary visual clutter.
+
+### Navigation
+
+```
+Dashboard
+Organizations
+Users & Roles
+Candidates
+Job Profiles
+Question Bank
+Question Collections
+Interview Templates
+Interviews
+Live Interview Room
+Assessments
+Selection Criteria
+Scorecards
+Hiring Decisions
+Reports
+Analytics
+Notifications
+Audit Logs
+Settings
+```
+
+Show navigation items based on user permissions.
+
+The live interview room must be optimized for desktop and laptop usage while supporting mobile devices within browser limitations.
+
+## 28. Application Security
+
+Implement security throughout the architecture.
+
+Required controls:
+
+- HTTPS.
+- Secure cookies.
+- CSRF protection.
+- XSS protection.
+- SQL injection prevention.
+- Input validation.
+- Output encoding.
+- Content Security Policy.
+- Rate limiting.
+- Tenant isolation.
+- RBAC.
+- Least-privilege permissions.
+- Secure file uploads.
+- File type and size validation.
+- Private storage buckets.
+- Expiring signed URLs.
+- Secure meeting tokens.
+- Webhook signature verification.
+- Replay attack prevention.
+- Secret management.
+- Dependency vulnerability scanning.
+- Sensitive data redaction.
+- Audit logging.
+
+Never expose Supabase service-role keys, Resend API keys or LiveKit secrets in frontend code.
+
+Never trust a client-provided role, organization ID, candidate ID or interview ID without server-side authorization.
+
+## 29. Environment Variables
+
+Use only necessary environment variables.
+
+Provide a documented `.env.example` with dummy values.
+
+Suggested configuration:
+
+```
+APP_URL=https://your-app.vercel.app
+
+NEXT_PUBLIC_SUPABASE_URL=https://example.supabase.co
+NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=your_publishable_key
+SUPABASE_SERVICE_ROLE_KEY=your_server_only_key
+
+RESEND_API_KEY=re_example
+EMAIL_FROM=Interview Platform <noreply@example.com>
+
+NEXT_PUBLIC_LIVEKIT_URL=wss://example.livekit.cloud
+LIVEKIT_API_KEY=example_key
+LIVEKIT_API_SECRET=example_secret
+
+AUTH_SECRET=replace_with_secure_random_secret
+ENCRYPTION_KEY=replace_with_secure_encryption_key
+```
+
+Add database connection configuration, service discovery URLs and internal service authentication credentials only where required by the actual deployment architecture.
+
+Do not distribute every secret to every microservice.
+
+Provide service-specific environment variable documentation.
+
+Store organization-specific business settings in the database instead of creating unnecessary environment variables.
+
+## 30. CI/CD and Deployment
+
+Use GitHub as the source of truth.
+
+Configure GitHub Actions for:
+
+- Dependency installation.
+- Linting.
+- Type checking.
+- Unit testing.
+- Integration testing.
+- Build validation.
+- Security scanning.
+- Migration validation.
+- Changed-service detection.
+- Independent microservice deployment.
+- Deployment verification.
+- Health checks.
+
+Use Vercel-compatible deployment configurations for the frontend, API Gateway and compatible stateless microservices.
+
+Do not assume every service can operate as a persistent server on Vercel.
+
+Provide deployment documentation for any service requiring an external runtime.
+
+Support:
+
+- Development environment.
+- Preview environment.
+- Production environment.
+
+Do not allow preview deployments to modify production candidate data.
+
+Use backward-compatible database migrations and controlled production deployment approvals.
+
+## 31. Performance and Scalability
+
+Design for:
+
+- Thousands of organizations.
+- Large candidate databases.
+- More than 100,000 question records.
+- Concurrent interview sessions.
+- Multiple interview panels.
+- Large question imports.
+- Real-time question delivery.
+- Concurrent evaluations.
+
+These are architectural design targets, not claims of free-tier capacity.
+
+Implement:
+
+- Server-side pagination.
+- Database indexing.
+- Efficient queries.
+- Lazy loading.
+- Connection pooling.
+- Appropriate caching.
+- Request deduplication.
+- Optimistic UI updates where safe.
+- Reconnection handling.
+- Idempotent writes.
+- Controlled concurrency.
+- Service isolation.
+
+Do not fetch unnecessary data.
+
+Do not subscribe every user to global real-time channels.
+
+## 32. Testing Requirements
+
+Create automated tests covering:
+
+- OTP authentication.
+- Session management.
+- RBAC.
+- Tenant isolation.
+- Question creation.
+- Bulk question import.
+- Multi-level filtering.
+- Interview scheduling.
+- Meeting authorization.
+- Question publishing.
+- Candidate reconnection.
+- Question visibility restrictions.
+- Score calculation.
+- Grade calculation.
+- Weighted evaluation.
+- Mandatory selection rules.
+- Missing assessment coverage.
+- Multiple interviewer aggregation.
+- Multi-round progression.
+- Scorecard generation.
+- Notification handling.
+- Hiring decision approval.
+- Audit logging.
+- Unauthorized access attempts.
+
+Include end-to-end tests for the complete interview lifecycle.
+
+Do not claim that video conferencing or external integrations have been tested successfully unless actual integration tests have passed.
+
+## 33. Complete End-to-End Business Workflow
+
+The final application must support the following complete workflow:
+
+1. Super Admin creates an organization.
+2. Organization Admin creates HR users and interviewers.
+3. HR creates a job profile.
+4. Hiring Manager configures selection criteria.
+5. Admin imports thousands of interview questions.
+6. HR creates a candidate profile.
+7. HR schedules an interview.
+8. Candidate receives an email invitation.
+9. Interviewer and candidate join the live interview room.
+10. Interviewer filters the centralized question bank.
+11. Interviewer publishes questions to the candidate in real time.
+12. Candidate answers using video, audio, text, code or screen sharing.
+13. Interviewer grades each answer.
+14. Interviewer records feedback.
+15. Interviewer ends the interview.
+16. Interview panel submits evaluations.
+17. Assessment Service calculates scores.
+18. Evaluation Service validates selection criteria.
+19. Reporting Service generates the scorecard.
+20. Hiring Manager reviews the result.
+21. Hiring Manager approves the final decision.
+22. Candidate receives an authorized result notification.
+23. All relevant activities are recorded in audit logs.
+
+## 34. Documentation and Deliverables
+
+Generate all required deliverables:
+
+- Complete application source code.
+- Fully functional frontend.
+- Independently deployable microservices.
+- API Gateway.
+- Database schema.
+- SQL migrations.
+- Database security policies.
+- Seed data.
+- Sample interview questions.
+- Sample evaluation templates.
+- Sample selection criteria.
+- Question import templates.
+- API documentation.
+- Architecture documentation.
+- Microservices communication diagrams.
+- Database ER diagram.
+- Authentication flow documentation.
+- Interview lifecycle documentation.
+- Deployment configurations.
+- GitHub Actions workflows.
+- Automated tests.
+- Environment variable documentation.
+- Local development instructions.
+- Supabase setup instructions.
+- Resend setup instructions.
+- LiveKit setup instructions.
+- Vercel deployment instructions.
+- Troubleshooting guide.
+- Security documentation.
+- Infrastructure cost and free-tier limitation documentation.
+- Complete README.md.
+
+## 35. Strict Implementation Instructions
+
+- Build the complete application, not a prototype.
+- Do not divide the development into phases.
+- Do not generate only UI screens.
+- Do not generate only an architecture plan.
+- Do not use mock APIs for production functionality.
+- Do not leave dummy buttons.
+- Do not leave TODO placeholders.
+- Do not hardcode user credentials.
+- Do not hardcode business rules.
+- Do not hardcode selection thresholds.
+- Do not expose secrets.
+- Do not compromise tenant isolation.
+- Do not implement fake video calling.
+- Do not implement fake real-time communication.
+- Do not implement fake scoring.
+- Do not silently fall back to localStorage as the production database.
+- Do not combine all microservices into a single business-logic service.
+- Do not add unnecessary infrastructure dependencies.
+- Do not require paid AI APIs for core functionality.
+- Ensure every UI action connects to actual backend functionality.
+- Ensure every microservice has clearly defined ownership.
+- Ensure every database migration is reproducible.
+- Ensure all modules are integrated.
+- Ensure the application builds successfully.
+- Validate functionality using automated tests.
+- Clearly identify any functionality requiring external credentials or infrastructure.
+- Never claim deployment or testing succeeded if it has not been performed.
+
+Generate the entire integrated codebase and supporting configuration. Begin implementation immediately rather than returning a proposal or a phase-wise development roadmap.
+
+The final result must be a secure, professional, scalable, production-oriented Interview Management and Assessment Platform.

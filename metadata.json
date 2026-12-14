@@ -1,0 +1,6 @@
+{
+  "name": "TalentGrid Interview & Assessment Platform",
+  "description": "Multi-tenant enterprise Interview Management and Assessment Platform with live WebRTC video rooms, real-time question publishing, centralized question bank, deterministic selection criteria engine, scorecards, and hiring decisions.",
+  "requestFramePermissions": ["camera", "microphone", "display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
